@@ -1,0 +1,81 @@
+{
+  "version": 2,
+  "hotkey": "Ctrl+Alt+G",
+  "timeoutSec": 10,
+  "tabs": [
+    {
+      "name": "httpbin.org",
+      "color": "#E8F1FF",
+      "items": [
+        {
+          "name": "GET /get",
+          "method": "GET",
+          "url": "https://httpbin.org/get",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "source", "value": "tapreq", "hot": true, "options": ["tapreq", "cli", "test"] }
+          ]
+        },
+        {
+          "name": "GET /status",
+          "method": "GET",
+          "url": "https://httpbin.org/status",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "code", "value": "200", "hot": true, "options": ["200", "204", "404", "500"] }
+          ]
+        },
+        {
+          "name": "POST /post",
+          "method": "POST",
+          "url": "https://httpbin.org/post",
+          "body": "{\"hello\":\"tapreq\"}",
+          "headers": { "Content-Type": "application/json" },
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "jsonplaceholder.typicode.com",
+      "color": "#EAF7EE",
+      "items": [
+        {
+          "name": "List posts",
+          "method": "GET",
+          "url": "https://jsonplaceholder.typicode.com/posts",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "userId", "value": "1", "hot": true, "options": ["1", "2", "3"] }
+          ]
+        },
+        {
+          "name": "Get post by id",
+          "method": "GET",
+          "url": "https://jsonplaceholder.typicode.com/posts/1",
+          "body": "",
+          "headers": {},
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "localhost:3000",
+      "color": "#FFF3E6",
+      "items": [
+        {
+          "name": "Local health",
+          "method": "GET",
+          "url": "/health",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "verbose", "value": "1", "hot": true, "options": ["0", "1"] }
+          ]
+        }
+      ]
+    }
+  ]
+}

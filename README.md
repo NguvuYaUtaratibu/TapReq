@@ -1,0 +1,130 @@
+# TapReq
+
+A lightweight, zero-dependency HTTP request tester that lives in the Windows system tray. Click a row to fire a request, see the status code and latency immediately, and never open a browser tab again.
+
+Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, no runtime. Copy the folder anywhere and it just works.
+
+## Features
+
+- **Tray-resident** — left-click the icon to pop up the panel; click outside to dismiss it (QQ style), or press the global hotkey `Ctrl+Alt+G`.
+- **Slanted socket tabs** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, `127.0.0.1:8080`, ...) in a custom-drawn, single-row angled tab strip. The active tab blends into its page background.
+- **One-click send** — requests run in a background runspace pool, so the UI never blocks. Each row shows a green/red result plus elapsed time.
+- **Hot parameter chips** — parameters marked `hot: true` show up as chips on the row. Click a chip for a value picker (with `options` presets or free input), and send from the same dialog. `Shift+click` opens the full parameter editor.
+- **Smart scheme inference** — multi-label domains default to `https`, `localhost`/IP/`host:port` default to `http`, an explicit scheme is respected, and bare paths (`/health`) attach to their socket.
+- **Quick actions** — open any URL in the default browser, copy the URL from the right-click menu, send all requests, or toggle "Start with Windows".
+- **CLI mode** — send a single request by name or index and get a JSON result for scripting.
+- **Self-test** — `-SelfTest` exercises the layout, geometry, hit testing and parameter model without showing a window.
+
+## Quick start
+
+1. Clone or download this folder.
+2. Copy `config.example.json` to `config.json` (or just run the tool — it creates a default config on first launch).
+3. Double-click **`start-hidden.vbs`** to launch with no console window. The icon appears in the notification area.
+4. Left-click the tray icon (or press `Ctrl+Alt+G`) to open the panel.
+
+> If Windows blocks the script, right-click `tapreq.ps1` → *Properties* → *Unblock*, or launch with `-ExecutionPolicy Bypass` (the VBS launcher already does this).
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `tapreq.ps1` | The entire application: config loading, HTTP core, WinForms UI, slanted tabs, dialogs, tray menu and self-test. |
+| `config.example.json` | Example configuration with public API endpoints. Copy to `config.json` to customize. |
+| `start-hidden.vbs` | Silent launcher — starts `tapreq.ps1` without a black PowerShell window and adapts to the folder path. |
+| `config.json` | Your personal config (created on first run, ignored by Git). |
+| `history.json` | Recently used values per parameter key (created automatically, ignored by Git). |
+| `LICENSE` | MIT License. |
+
+## Usage
+
+| Action | Result |
+| --- | --- |
+| Left-click tray icon / `Ctrl+Alt+G` | Show or hide the panel |
+| Click a row | Send that request |
+| `Shift+click` a row or click the pencil | Open the parameter editor |
+| Click a hot chip | Pick or type a parameter value, then send |
+| Click the globe | Open the resolved URL in the default browser |
+| Click the bin | Delete the item (confirms first) |
+| Right-click a row | Copy URL / Open in browser |
+| Tray right-click | Open panel, Send all, Reload config, Edit config file, Start with Windows, Exit |
+| Filter box | Narrow rows by name or URL |
+
+### Example URLs in the default config
+
+All sample URLs use public demo services — no internal hosts or credentials:
+
+- `https://httpbin.org/get` — GET with a `source` hot chip
+- `https://httpbin.org/status` — GET with a `code` hot chip (`200` / `204` / `404` / `500`)
+- `https://httpbin.org/post` — POST with a JSON body and `Content-Type` header
+- `https://jsonplaceholder.typicode.com/posts` — GET with a `userId` hot chip
+- `https://jsonplaceholder.typicode.com/posts/1` — GET a single resource
+- `/health` on the `localhost:3000` socket — relative path demo
+
+## Configuration
+
+`config.json` is UTF-8 JSON:
+
+```json
+{
+  "version": 2,
+  "hotkey": "Ctrl+Alt+G",
+  "timeoutSec": 10,
+  "tabs": [
+    {
+      "name": "httpbin.org",
+      "color": "#E8F1FF",
+      "items": [
+        {
+          "name": "GET /get",
+          "method": "GET",
+          "url": "https://httpbin.org/get",
+          "body": "",
+          "headers": {},
+          "params": [
+            {
+              "key": "source",
+              "value": "tapreq",
+              "enabled": true,
+              "hot": true,
+              "options": ["tapreq", "cli", "test"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `tabs[].name` — the socket name and tab label. `tabs[].color` — background colour (`#RRGGBB`).
+- `items[].url` — full URL, `host[:port]/path`, or a bare path attached to its socket.
+- `params[]` — `key` / `value` / `enabled` (default `true`) / `hot` (show as a chip) / `options` (preset values for the chip picker).
+- `method` — `GET`, `POST`, `PUT`, `DELETE`, etc. `body` and `headers` are sent for non-GET requests.
+- Legacy v1 flat configs (a top-level `items` array) are migrated automatically on load.
+
+## CLI mode
+
+```powershell
+# Send one request by name (fuzzy match) or 1-based index; prints JSON and exits
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -SendOnce 'GET /get'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -SendOnce 1
+
+# Use a different config file
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -ConfigPath .\other.json
+
+# Verify the build (no window, no tray icon)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -SelfTest
+```
+
+`-SendOnce` outputs JSON like `{"ok":true,"status":200,"statusText":"OK","elapsedMs":184,"url":"https://httpbin.org/get?source=tapreq","method":"GET"}`.
+
+## Notes
+
+- Windows PowerShell 5.1 is required (ships with Windows 10/11). `tapreq.ps1` is saved as UTF-8 **with BOM** so PowerShell 5.1 reads it correctly — please keep the BOM if you edit it with a plain text editor.
+- Self-signed certificates are accepted because this is a local debugging tool. Do not use it to handle sensitive credentials.
+- Response bodies are intentionally discarded; the tool focuses on status codes and latency.
+- Only one instance runs at a time (a lock file prevents duplicates).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

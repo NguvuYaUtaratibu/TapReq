@@ -1,0 +1,17 @@
+# Personal runtime files
+config.json
+history.json
+*.lock
+
+# Windows / editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
+
+# Logs and temporary files
+*.log
+*.tmp
