@@ -9,6 +9,7 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 - **Tray-resident** — left-click the icon to pop up the panel; click outside to dismiss it (QQ style), or press the global hotkey `Ctrl+Alt+G`.
 - **Slanted socket tabs** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, `127.0.0.1:8080`, ...) in a custom-drawn, single-row angled tab strip. The active tab blends into its page background.
 - **One-click send** — requests run in a background runspace pool, so the UI never blocks. Each row shows a green/red result plus elapsed time.
+- **Abort in-flight requests** — a red `Abort` button appears in the header while requests are pending; clicking it aborts the underlying HTTP connections immediately instead of waiting for the timeout. Clicking a busy row aborts just that request (status shows `Aborted`).
 - **Hot parameter chips** — parameters marked `hot: true` show up as chips on the row. Click a chip for a value picker (with `options` presets or free input), and send from the same dialog. `Shift+click` opens the full parameter editor.
 - **Smart scheme inference** — multi-label domains default to `https`, `localhost`/IP/`host:port` default to `http`, an explicit scheme is respected, and bare paths (`/health`) attach to their socket.
 - **Quick actions** — open any URL in the default browser, copy the URL from the right-click menu, send all requests, or toggle "Start with Windows".
@@ -40,7 +41,8 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 | Action | Result |
 | --- | --- |
 | Left-click tray icon / `Ctrl+Alt+G` | Show or hide the panel |
-| Click a row | Send that request |
+| Click a row | Send that request (or abort it if that row is currently sending) |
+| Click `Abort` in the header | Abort all in-flight requests immediately |
 | `Shift+click` a row or click the pencil | Open the parameter editor |
 | Click a hot chip | Pick or type a parameter value, then send |
 | Click the globe | Open the resolved URL in the default browser |
@@ -122,7 +124,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -SelfTest
 
 - Windows PowerShell 5.1 is required (ships with Windows 10/11). `tapreq.ps1` is saved as UTF-8 **with BOM** so PowerShell 5.1 reads it correctly — please keep the BOM if you edit it with a plain text editor.
 - Self-signed certificates are accepted because this is a local debugging tool. Do not use it to handle sensitive credentials.
-- Response bodies are intentionally discarded; the tool focuses on status codes and latency.
+- Response bodies are intentionally discarded; the tool focuses on status codes and latency. Requests use `HttpWebRequest` so the client can `Abort()` a hung connection on demand.
 - Only one instance runs at a time (a lock file prevents duplicates).
 
 ## License

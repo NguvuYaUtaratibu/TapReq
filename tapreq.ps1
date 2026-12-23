@@ -56,17 +56,17 @@ $script:RequestCore = {
         [string]$Method = 'GET',
         [string]$Body = '',
         $Headers = $null,
-        [int]$TimeoutSec = 10
+        [int]$TimeoutSec = 10,
+        $CancelSlot = $null
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $ProgressPreference = 'SilentlyContinue'   # silence the Invoke-WebRequest progress bar
     $out = [pscustomobject]@{
         ok = $false; status = 0; statusText = ''; error = ''
-        elapsedMs = 0; url = $Url; method = $Method
+        elapsedMs = 0; url = $Url; method = $Method; cancelled = $false
     }
     if ($Method -notmatch '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$') { $Method = 'GET'; $out.method = 'GET' }
 
-        # Fallback: "localhost" can resolve to ::1 while the service only listens on IPv4 - retry once with 127.0.0.1
+    # Fallback: "localhost" can resolve to ::1 while the service only listens on IPv4 - retry once with 127.0.0.1
     $targets = New-Object 'System.Collections.Generic.List[string]'
     [void]$targets.Add($Url)
     if ($Url -match '(?i)^https?://localhost(:|/|$)') {
@@ -75,41 +75,77 @@ $script:RequestCore = {
 
     $lastErr = ''
     foreach ($t in $targets) {
+        if ($CancelSlot -ne $null -and $CancelSlot.Cancelled) { $out.cancelled = $true; break }
+        $req = $null
         try {
             if ($t -like 'https://*') {
-                                # This is a debugging tool, so accept self-signed certificates and do not stall on TLS validation
+                # This is a debugging tool, so accept self-signed certificates and do not stall on TLS validation
                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
             }
-            $p = @{
-                Uri = $t; Method = $Method; TimeoutSec = $TimeoutSec
-                UseBasicParsing = $true; ErrorAction = 'Stop'
-                UserAgent = 'TapReq/1.0'
+            # HttpWebRequest (instead of Invoke-WebRequest) lets the UI thread Abort() an in-flight request
+            $req = [System.Net.HttpWebRequest]::Create($t)
+            # Publish the request immediately so Abort can reach it even right after launch
+            if ($CancelSlot -ne $null) {
+                $CancelSlot.Req = $req
+                if ($CancelSlot.Cancelled) { $req.Abort(); $out.cancelled = $true; break }
             }
-            if (-not [string]::IsNullOrWhiteSpace($Body)) { $p['Body'] = $Body }
-            if ($Headers -is [System.Collections.IDictionary] -and $Headers.Count -gt 0) { $p['Headers'] = $Headers }
-            $resp = Invoke-WebRequest @p
+            $req.Method = $Method
+            $req.Timeout = [Math]::Max(1, $TimeoutSec) * 1000
+            $req.ReadWriteTimeout = [Math]::Max(1, $TimeoutSec) * 1000
+            $req.UserAgent = 'TapReq/1.0'
+            $req.AllowAutoRedirect = $true
+            $req.KeepAlive = $false
+            if ($Headers -is [System.Collections.IDictionary] -and $Headers.Count -gt 0) {
+                foreach ($hk in $Headers.Keys) {
+                    $hv = [string]$Headers[$hk]
+                    if ($hk -ieq 'User-Agent') { $req.UserAgent = $hv }
+                    elseif ($hk -ieq 'Host' -or $hk -ieq 'Content-Length' -or $hk -ieq 'Connection') { continue }
+                    else { try { $req.Headers.Add([string]$hk, $hv) } catch { } }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Body)) {
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+                $req.ContentLength = $bytes.Length
+                $rs = $req.GetRequestStream()
+                try { $rs.Write($bytes, 0, $bytes.Length) } finally { try { $rs.Close() } catch { } }
+            }
+            $resp = $req.GetResponse()
             $out.ok = $true
             $out.status = [int]$resp.StatusCode
             $out.statusText = [string]$resp.StatusDescription
             $out.url = $t
+            try { $resp.Close() } catch { }
             $lastErr = ''
             break
         } catch {
+            if ($CancelSlot -ne $null -and $CancelSlot.Cancelled) { $out.cancelled = $true; break }
+            # PS 5.1 wraps WebException in MethodInvocationException - check both layers
+            $wex = $_.Exception -as [System.Net.WebException]
+            if ($wex -eq $null -and $_.Exception.InnerException -ne $null) {
+                $wex = $_.Exception.InnerException -as [System.Net.WebException]
+            }
+            if ($wex -ne $null -and $wex.Status -eq [System.Net.WebExceptionStatus]::RequestAborted) {
+                $out.cancelled = $true
+                break
+            }
             $lastErr = $_.Exception.Message
             $respEx = $null
-            try { $respEx = $_.Exception.Response } catch { $respEx = $null }
+            try { if ($wex -ne $null) { $respEx = $wex.Response } } catch { $respEx = $null }
             if ($respEx -ne $null -and $respEx.StatusCode) {
-                                # The server answered but the HTTP layer failed (404/500, ...) - a meaningful status code, no need to try another address
+                # The server answered but the HTTP layer failed (404/500, ...) - a meaningful status code, no need to try another address
                 $out.status = [int]$respEx.StatusCode
                 $out.statusText = [string]$respEx.StatusDescription
                 $out.url = $t
                 $lastErr = "HTTP $([int]$respEx.StatusCode)"
+                try { $respEx.Close() } catch { }
                 break
             }
-                        # Connection level error (refused / timeout / DNS) -> try the next candidate address
+            # Connection level error (refused / timeout / DNS) -> try the next candidate address
+        } finally {
+            if ($CancelSlot -ne $null) { $CancelSlot.Req = $null }
         }
     }
-    $out.error = $lastErr
+    if ($out.cancelled) { $out.error = 'CANCELLED' } else { $out.error = $lastErr }
     $out.elapsedMs = [int]$sw.Elapsed.TotalMilliseconds
     $out
 }
@@ -714,18 +750,22 @@ function Start-ItemRequest {
         Save-ParamHistory
         $ps = [powershell]::Create()
         $ps.RunspacePool = $script:pool
+        $slot = @{ Req = $null; Cancelled = $false }
         [void]$ps.AddScript($script:RequestCore).
             AddArgument([string]$finalUrl).
             AddArgument([string]$tag.item.method).
             AddArgument([string]$tag.item.body).
             AddArgument($tag.item.headers).
-            AddArgument([int]$script:cfg.timeoutSec)
+            AddArgument([int]$script:cfg.timeoutSec).
+            AddArgument($slot)
         $handle = $ps.BeginInvoke()
         [void]$script:pending.Add([pscustomobject]@{
             PS = $ps; Handle = $handle; Row = $Row; Item = $tag.item; Url = $finalUrl
+            CancelSlot = $slot; CancelledAt = $null
         })
+        if ($script:btnAbort -ne $null) { $script:btnAbort.Enabled = ($script:pending.Count -gt 0) }
         if ($script:statusLabel -ne $null) {
-                        $script:statusLabel.Text = ('Sending... ' + $tag.item.method + ' ' + $finalUrl)
+            $script:statusLabel.Text = ('Sending... ' + $tag.item.method + ' ' + $finalUrl)
             $script:statusLabel.ForeColor = $script:colors.Orange
         }
     } catch {
@@ -736,11 +776,45 @@ function Start-ItemRequest {
     }
 }
 
+# Client-side abort: Abort() the underlying connection and update the UI immediately;
+# stopping the pipeline is deferred to pollTimer so the click never blocks the UI thread.
+function Cancel-PendingRequests {
+    param($OnlyRow = $null)
+    $n = 0
+    foreach ($job in @($script:pending)) {
+        if ($OnlyRow -ne $null -and $job.Row -ne $OnlyRow) { continue }
+        if ($job.CancelSlot -ne $null) {
+            $job.CancelSlot.Cancelled = $true
+            try { if ($job.CancelSlot.Req -ne $null) { $job.CancelSlot.Req.Abort() } } catch { }
+        }
+        $job.CancelledAt = [DateTime]::UtcNow
+        # Optimistic update: show "Aborted" on click instead of waiting for the pipeline to unwind
+        $tag = $job.Row.Tag
+        $script:busyRows.Remove($job.Row)
+        $job.Row.BackColor = $script:colors.Busy
+        $tag.status.Text = 'Aborted'
+        $tag.status.ForeColor = $script:colors.Orange
+        $script:flashTimer.Start()
+        $n++
+    }
+    $active = @($script:pending | Where-Object { $_.CancelSlot -eq $null -or -not $_.CancelSlot.Cancelled }).Count
+    if ($script:btnAbort -ne $null) { $script:btnAbort.Enabled = ($active -gt 0) }
+    if ($n -gt 0 -and $script:statusLabel -ne $null) {
+        $script:statusLabel.Text = (' Aborted ' + $n + ' in-flight request(s)')
+        $script:statusLabel.ForeColor = $script:colors.Orange
+    }
+    return $n
+}
+
 function Update-RowResult {
     param($Row, $Res)
     $tag = $Row.Tag
     $script:busyRows.Remove($Row)
-    if ($Res.ok) {
+    if ($Res.cancelled) {
+        $Row.BackColor = $script:colors.Busy
+        $tag.status.Text = 'Aborted'
+        $tag.status.ForeColor = $script:colors.Orange
+    } elseif ($Res.ok) {
         $Row.BackColor = $script:colors.Ok
         $tag.status.Text = [string]$Res.status
         $tag.status.ForeColor = $script:colors.Green
@@ -753,9 +827,14 @@ function Update-RowResult {
         $tag.status.Text = 'ERR'
         $tag.status.ForeColor = $script:colors.Red
     }
-        # restore the normal background colour after 0.8 seconds
+    # restore the normal background colour after 0.8 seconds
     $script:flashTimer.Start()
     if ($script:statusLabel -ne $null) {
+        if ($Res.cancelled) {
+            $script:statusLabel.Text = ('Aborted ' + $Res.method + ' ' + $Res.url)
+            $script:statusLabel.ForeColor = $script:colors.Orange
+            return
+        }
         $summary = '{0} {1} -> {2}' -f $Res.method, $Res.url, $Res.status
         if ($Res.ok) { $summary += ' ' + $Res.statusText }
         $summary += '  ' + $Res.elapsedMs + 'ms'
@@ -766,28 +845,47 @@ function Update-RowResult {
 }
 
 $script:pollTimer = New-Object System.Windows.Forms.Timer
-$script:pollTimer.Interval = 200
+$script:pollTimer.Interval = 60
 $script:pollTimer.Add_Tick({
-    if ($script:pending.Count -eq 0) { return }
+    if ($script:pending.Count -eq 0) {
+        if ($script:btnAbort -ne $null -and $script:btnAbort.Enabled) { $script:btnAbort.Enabled = $false }
+        return
+    }
     $doneList = New-Object System.Collections.ArrayList
     foreach ($job in @($script:pending)) {
-        if (-not $job.Handle.IsCompleted) { continue }
+        if (-not $job.Handle.IsCompleted) {
+            # Fallback: only Stop() the pipeline if Abort did not unwind it within 150ms
+            if ($job.CancelSlot -ne $null -and $job.CancelSlot.Cancelled -and $job.CancelledAt -ne $null) {
+                if (([DateTime]::UtcNow - $job.CancelledAt).TotalMilliseconds -gt 150) {
+                    try { $job.PS.Stop() } catch { }
+                }
+            }
+            continue
+        }
         [void]$doneList.Add($job)
         $res = $null
-        try {
-            $res = $job.PS.EndInvoke($job.Handle) | Select-Object -First 1
-        } catch {
+        if ($job.CancelSlot -ne $null -and $job.CancelSlot.Cancelled) {
+            # Ignore pipeline-stop exceptions for aborted requests and report a clean cancellation
             $res = [pscustomobject]@{
-                ok = $false; status = 0; statusText = ''
-                error = $_.Exception.Message; elapsedMs = 0
-                url = $job.Url; method = $job.Item.method
+                ok = $false; status = 0; statusText = ''; error = 'CANCELLED'; elapsedMs = 0
+                url = $job.Url; method = $job.Item.method; cancelled = $true
             }
-        } finally {
-            try { $job.PS.Dispose() } catch { }
+        } else {
+            try {
+                $res = $job.PS.EndInvoke($job.Handle) | Select-Object -First 1
+            } catch {
+                $res = [pscustomobject]@{
+                    ok = $false; status = 0; statusText = ''
+                    error = $_.Exception.Message; elapsedMs = 0
+                    url = $job.Url; method = $job.Item.method; cancelled = $false
+                }
+            }
         }
+        try { $job.PS.Dispose() } catch { }
         try { Update-RowResult -Row $job.Row -Res $res } catch { }
     }
     foreach ($job in $doneList) { [void]$script:pending.Remove($job) }
+    if ($script:btnAbort -ne $null) { $script:btnAbort.Enabled = ($script:pending.Count -gt 0) }
 })
 $script:pollTimer.Start()
 
@@ -858,7 +956,7 @@ $titleLbl.Text = '  TapReq'
 $titleLbl.ForeColor = [System.Drawing.Color]::White
 $titleLbl.Font = $script:fontBold
 $titleLbl.Dock = 'Left'
-$titleLbl.Width = 190
+$titleLbl.Width = 176
 $titleLbl.TextAlign = 'MiddleLeft'
 $head.Controls.Add($titleLbl)
 
@@ -875,8 +973,14 @@ function New-HeadButton([string]$text, [int]$x) {
     $b.Cursor = [System.Windows.Forms.Cursors]::Hand
     return $b
 }
+# Enabled only while requests are in flight: aborts all pending requests
+# (clicking a busy row aborts just that row)
+$script:btnAbort = New-HeadButton 'Abort' ($panelW - 194)
+$script:btnAbort.BackColor = [System.Drawing.Color]::FromArgb(205, 74, 74)
+$script:btnAbort.Enabled = $false
 $btnCfg = New-HeadButton 'Config' ($panelW - 132)
 $btnReload = New-HeadButton 'Reload' ($panelW - 70)
+$head.Controls.Add($script:btnAbort)
 $head.Controls.Add($btnCfg)
 $head.Controls.Add($btnReload)
 
@@ -1088,8 +1192,10 @@ $script:rowClick = {
         if ($row -isnot [System.Windows.Forms.Panel]) { $row = $row.Parent }
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
                         # Shift+click opens the parameter editor, a plain click sends right away
+            # (or aborts that single request if the row is currently busy)
             $shift = ([System.Windows.Forms.Control]::ModifierKeys -band [System.Windows.Forms.Keys]::Shift) -ne 0
             if ($shift) { Show-ParamEditor -Row $row }
+            elseif ($script:busyRows -contains $row) { [void](Cancel-PendingRequests -OnlyRow $row) }
             else { Start-ItemRequest -Row $row }
         } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
             $script:contextRow = $row
@@ -2052,6 +2158,10 @@ $filterBox.Add_TextChanged({
 #------------------------------------------------------------
 # Header button events
 #------------------------------------------------------------
+$script:btnAbort.Add_Click({
+    [void](Cancel-PendingRequests)
+})
+
 $btnCfg.Add_Click({
     try {
         if (-not (Test-Path -LiteralPath $ConfigPath)) {
@@ -2248,6 +2358,9 @@ if ($SelfTest) {
     }
     if ($scrollBad) { Write-Output 'SCROLL : FAILED (AutoScroll must be off)'; exit 1 }
     Write-Output 'SCROLL : ok'
+    # Abort button assertion: must exist and start disabled (enabled only while requests are in flight)
+    if ($script:btnAbort -eq $null -or $script:btnAbort.Enabled) { Write-Output 'CANCEL : FAILED (button should start disabled)'; exit 1 }
+    Write-Output 'CANCEL : ok'
         # Slanted tab assertions: every label must fit on one row (each with its own slot, strip height covers the rotated bounding box)
     $slots = @($script:tabSlots)
     if ($slots.Count -ne @($script:pages).Count) {
