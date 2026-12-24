@@ -10,6 +10,7 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 - **Slanted socket tabs** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, `127.0.0.1:8080`, ...) in a custom-drawn, single-row angled tab strip. The active tab blends into its page background.
 - **One-click send** — requests run in a background runspace pool, so the UI never blocks. Each row shows a green/red result plus elapsed time.
 - **Abort in-flight requests** — a red `Abort` button appears in the header while requests are pending; clicking it aborts the underlying HTTP connections immediately instead of waiting for the timeout. Clicking a busy row aborts just that request (status shows `Aborted`).
+- **Add URL from the panel** — click `+ Add` (or tray menu → *Add URL...*), paste a URL and it is validated live, written to `config.json` as a `GET` item and selected immediately. Query parameters are split into editable params; the item joins its existing socket tab or creates a new tab (up to 7 sockets). Oversized URLs (over 2048 characters, e.g. base64 payloads) and endpoints already present with only different parameters are rejected with a red hint.
 - **Hot parameter chips** — parameters marked `hot: true` show up as chips on the row. Click a chip for a value picker (with `options` presets or free input), and send from the same dialog. `Shift+click` opens the full parameter editor.
 - **Smart scheme inference** — multi-label domains default to `https`, `localhost`/IP/`host:port` default to `http`, an explicit scheme is respected, and bare paths (`/health`) attach to their socket.
 - **Quick actions** — open any URL in the default browser, copy the URL from the right-click menu, send all requests, or toggle "Start with Windows".
@@ -47,9 +48,10 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 | Click a hot chip | Pick or type a parameter value, then send |
 | Click the globe | Open the resolved URL in the default browser |
 | Click the bin | Delete the item (confirms first) |
+| Click `+ Add` / tray → *Add URL...* | Paste a URL and store it in `config.json` as a new `GET` row |
 | Right-click a row | Copy URL / Open in browser |
-| Tray right-click | Open panel, Send all, Reload config, Edit config file, Start with Windows, Exit |
-| Filter box | Narrow rows by name or URL |
+| Tray right-click | Open panel, Add URL, Send all, Reload config, Edit config file, Start with Windows, Exit |
+| Filter box | Narrow rows by name or URL (a filter with no matches keeps the window size) |
 
 ### Example URLs in the default config
 
@@ -126,6 +128,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tapreq.ps1 -SelfTest
 - Self-signed certificates are accepted because this is a local debugging tool. Do not use it to handle sensitive credentials.
 - Response bodies are intentionally discarded; the tool focuses on status codes and latency. Requests use `HttpWebRequest` so the client can `Abort()` a hung connection on demand.
 - Only one instance runs at a time (a lock file prevents duplicates).
+- Limits for *Add URL*: URL length ≤ 2048 characters, at most 7 sockets, `http`/`https` only. Duplicate detection compares the base URL only (scheme filled in, host lower-cased, default port dropped), so the same endpoint with different parameters is reported instead of being added twice.
+- Filtering with zero matches keeps the window at its current height (the slanted tab strip is never clipped off the bottom).
 
 ## License
 

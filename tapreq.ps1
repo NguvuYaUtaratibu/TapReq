@@ -237,6 +237,11 @@ $script:DefaultConfigJson = @'
 }
 '@
 
+# Limits for "Add URL" and the tab colour palette (7 sockets is the capacity of the slanted strip)
+$script:tabPalette = @('#E8F1FF', '#EAF7EE', '#FFF3E6', '#F3E8FF', '#FDE8E8', '#E8FBFB', '#FCE8F3')
+$script:maxAddUrlLength = 2048   # total URL length cap: keeps out oversized parameters such as base64 images
+$script:maxSockets = 7           # socket tab cap
+
 function Get-AppConfig {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -259,7 +264,7 @@ function Get-AppConfig {
         Add-Member -InputObject $cfg -NotePropertyName hotkey -NotePropertyValue 'Ctrl+Alt+G' -Force
     }
 
-    $palette = @('#E8F1FF', '#EAF7EE', '#FFF3E6', '#F3E8FF', '#FDE8E8', '#E8FBFB')
+    $palette = $script:tabPalette
 
         # v1 -> v2 migration: flat items are grouped automatically by the socket (host:port) of their URL
     if ((-not $cfg.PSObject.Properties['tabs'] -or $null -eq $cfg.tabs) -and
@@ -441,6 +446,204 @@ function Get-ItemUrl {
     if ($q -eq '') { return $base }
     if ($base -match '\?') { return $base + '&' + $q }
     return $base + '?' + $q
+}
+
+#------------------------------------------------------------
+# Add URL (paste and store): validation + duplicate check + socket merge
+#   plan = read only pre-check result (shown live in the dialog and tested directly by SelfTest)
+#   Only Add-UrlItemToConfig really changes the config object
+#------------------------------------------------------------
+function ConvertTo-DedupeKey {
+    param([string]$Url)
+    # Dedupe key: base only (query string / fragment ignored), scheme filled in, host lower cased, default port dropped, trailing slash trimmed
+    $u = [string]$Url
+    $u = $u.Trim()
+    if ($u -eq '') { return '' }
+    $scheme = ''
+    $rest = $u
+    if ($u -match '^(?i)([a-z][a-z0-9+.\-]*)://(.*)$') {
+        $scheme = $Matches[1].ToLower()
+        $rest = $Matches[2]
+    }
+    $rest = ($rest -split '#')[0]
+    $authority = $rest
+    $path = ''
+    $cut = $rest.IndexOfAny([char[]]@('/', '?'))
+    if ($cut -ge 0) {
+        $authority = $rest.Substring(0, $cut)
+        $path = $rest.Substring($cut)
+    }
+    $qi = $path.IndexOf('?')
+    if ($qi -ge 0) { $path = $path.Substring(0, $qi) }
+    if ($scheme -eq '') { $scheme = Get-SocketDefaultScheme $authority }
+    $hostPart = $authority
+    $port = ''
+    if ($authority -match '^(?<h>\[[^\]]+\]|[^:]+):(?<p>\d+)$') {
+        $hostPart = $Matches['h']; $port = $Matches['p']
+    }
+    $hostPart = $hostPart.ToLower()
+    if (($scheme -eq 'http' -and $port -eq '80') -or ($scheme -eq 'https' -and $port -eq '443')) { $port = '' }
+    $path = $path.TrimEnd('/')
+    $key = $scheme + '://' + $hostPart
+    if ($port -ne '') { $key += ':' + $port }
+    $key += $path
+    return $key
+}
+
+function Get-AddUrlPlan {
+    param([string]$RawUrl, $Config)
+    $plan = [pscustomobject]@{
+        ok = $false; error = ''; rawLength = 0
+        base = ''; socket = ''; name = ''; params = @()
+        tabMode = ''; tabIndex = -1; tabName = ''; dedupeKey = ''
+    }
+    $u = ''
+    if ($RawUrl -ne $null) { $u = [string]$RawUrl }
+    $u = $u.Trim()
+    $plan.rawLength = $u.Length
+    if ($u -eq '') { $plan.error = 'Paste a URL'; return $plan }
+    if ($u -match '\s') { $plan.error = 'The URL must not contain spaces or line breaks'; return $plan }
+    if ($u.Length -gt $script:maxAddUrlLength) {
+        $plan.error = ('URL is too long (' + $u.Length + ' / ' + $script:maxAddUrlLength + ' chars) - looks like an oversized parameter such as base64, rejected')
+        return $plan
+    }
+    # Scheme: only http / https are accepted; when omitted it is inferred with the socket rules
+    $scheme = ''
+    $rest = $u
+    if ($u -match '^(?i)([a-z][a-z0-9+.\-]*)://') {
+        $scheme = $Matches[1].ToLower()
+        if ($scheme -ne 'http' -and $scheme -ne 'https') {
+            $plan.error = 'Only http / https links are supported'
+            return $plan
+        }
+        $rest = $u.Substring($Matches[0].Length)
+    }
+    $rest = ($rest -split '#')[0]
+    $authority = $rest
+    $tail = ''
+    $cut = $rest.IndexOfAny([char[]]@('/', '?'))
+    if ($cut -ge 0) { $authority = $rest.Substring(0, $cut); $tail = $rest.Substring($cut) }
+    $path = $tail
+    $query = ''
+    $qi = $tail.IndexOf('?')
+    if ($qi -ge 0) { $path = $tail.Substring(0, $qi); $query = $tail.Substring($qi + 1) }
+    if ($authority -eq '') { $plan.error = 'Missing host / socket'; return $plan }
+    $mHost = [regex]::Match($authority, '^(?<h>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?)(?::(?<p>\d{1,5}))?$')
+    if (-not $mHost.Success) { $plan.error = 'Invalid host or port: ' + $authority; return $plan }
+    $socketHost = $mHost.Groups['h'].Value.ToLower()
+    $portStr = ''
+    if ($mHost.Groups['p'].Success) {
+        $pn = [int]$mHost.Groups['p'].Value
+        if ($pn -lt 1 -or $pn -gt 65535) { $plan.error = 'Port out of range: ' + $mHost.Groups['p'].Value; return $plan }
+        if (-not (($scheme -eq 'http' -and $pn -eq 80) -or ($scheme -eq 'https' -and $pn -eq 443))) { $portStr = [string]$pn }
+    }
+    $socket = $socketHost
+    if ($portStr -ne '') { $socket += ':' + $portStr }
+    if ($scheme -ne '') { $base = $scheme + '://' + $socket + $path } else { $base = $socket + $path }
+
+    # Dedupe key: the same base means the same endpoint, even when the parameters differ
+    $key = ConvertTo-DedupeKey -Url $base
+    $plan.dedupeKey = $key
+    $tabs = @($Config.tabs)
+    foreach ($tab in $tabs) {
+        foreach ($it in @($tab.items)) {
+            if ($null -eq $it) { continue }
+            $itBase = ''
+            if ($it.PSObject.Properties['base'] -and $it.base) { $itBase = [string]$it.base }
+            elseif ($it.PSObject.Properties['url'] -and $it.url) { $itBase = [string]$it.url }
+            if ($itBase -eq '') { continue }
+            $itKey = ConvertTo-DedupeKey -Url (Resolve-ItemBase -Item $it)
+            if ($itKey -eq $key) {
+                $plan.error = ('Already configured: [' + [string]$tab.name + '] ' + [string]$it.name + ' (only the parameters differ - edit the parameters of the existing row instead)')
+                return $plan
+            }
+        }
+    }
+
+    # Socket merge: join an existing tab, or create a new one (subject to the cap)
+    $foundIdx = -1
+    for ($i = 0; $i -lt $tabs.Count; $i++) {
+        if ([string]$tabs[$i].name -ieq $socket) { $foundIdx = $i; break }
+    }
+    if ($foundIdx -ge 0) {
+        $plan.tabMode = 'existing'; $plan.tabIndex = $foundIdx; $plan.tabName = [string]$tabs[$foundIdx].name
+    } else {
+        if ($tabs.Count -ge $script:maxSockets) {
+            $plan.error = ('Already ' + $tabs.Count + ' sockets (the cap is ' + $script:maxSockets + ') - cannot create another tab')
+            return $plan
+        }
+        $plan.tabMode = 'new'; $plan.tabIndex = -1; $plan.tabName = $socket
+    }
+
+    # Name: last path segment; host name when empty / root path; duplicates in the same tab get (2)(3)...
+    $nm = ''
+    $seg = $path.TrimEnd('/')
+    if ($seg -match '([^/]+)$') { $nm = $Matches[1] }
+    if ($nm -eq '') { $nm = $socketHost }
+    try { $nm = [System.Uri]::UnescapeDataString($nm) } catch { }
+    if ($nm.Length -gt 36) { $nm = $nm.Substring(0, 36) }
+    $taken = @{}
+    if ($foundIdx -ge 0) {
+        foreach ($it2 in @($tabs[$foundIdx].items)) {
+            if ($null -ne $it2) { $taken[([string]$it2.name).ToLower()] = $true }
+        }
+    }
+    $cand = $nm; $suffix = 2
+    while ($taken.ContainsKey($cand.ToLower())) { $cand = $nm + ' (' + $suffix + ')'; $suffix++ }
+
+    $plist = @()
+    if ($query -ne '') {
+        foreach ($pair in (ConvertFrom-QueryString -Query $query)) {
+            $plist += [pscustomobject]@{ key = [string]$pair.key; value = [string]$pair.value; enabled = $true; hot = $false; options = @() }
+        }
+    }
+    $plan.ok = $true
+    $plan.base = $base
+    $plan.socket = $socket
+    $plan.name = $cand
+    $plan.params = $plist
+    return $plan
+}
+
+function Add-UrlItemToConfig {
+    param($Config, $Plan)
+    if ($null -eq $Plan -or -not $Plan.ok) { return $null }
+    $item = [pscustomobject]@{
+        name = [string]$Plan.name
+        method = 'GET'
+        url = [string]$Plan.base
+        body = ''
+        headers = @{}
+        params = @($Plan.params)
+        base = [string]$Plan.base
+        socket = [string]$Plan.socket
+        id = ([string]$Plan.socket + '|' + [string]$Plan.name)
+    }
+    $tabs = @($Config.tabs)
+    if ($Plan.tabMode -eq 'existing' -and $Plan.tabIndex -ge 0 -and $Plan.tabIndex -lt $tabs.Count) {
+        $tab = $tabs[$Plan.tabIndex]
+        $items = @($tab.items)
+        $items += $item
+        Add-Member -InputObject $tab -NotePropertyName items -NotePropertyValue $items -Force
+        return $tab
+    }
+    # New tab: take the first colour of the palette that is not in use yet
+    $used = @{}
+    foreach ($t in $tabs) {
+        if ($t.PSObject.Properties['color']) { $used[([string]$t.color).ToUpper()] = $true }
+    }
+    $color = $script:tabPalette[$tabs.Count % $script:tabPalette.Count]
+    foreach ($c in $script:tabPalette) {
+        if (-not $used.ContainsKey($c.ToUpper())) { $color = $c; break }
+    }
+    $newTab = [pscustomobject][ordered]@{
+        name = [string]$Plan.socket
+        color = [string]$color
+        items = @($item)
+    }
+    $tabs += $newTab
+    Add-Member -InputObject $Config -NotePropertyName tabs -NotePropertyValue @($tabs) -Force
+    return $newTab
 }
 
 #------------------------------------------------------------
@@ -987,9 +1190,22 @@ $head.Controls.Add($btnReload)
 # Filter box
 $filterBox = New-Object System.Windows.Forms.TextBox
 $filterBox.Location = New-Object System.Drawing.Point(12, 50)
-$filterBox.Size = New-Object System.Drawing.Size(($panelW - 24), 24)
+$filterBox.Size = New-Object System.Drawing.Size(($panelW - 24 - 76), 24)
 $filterBox.Font = $script:fontMain
 $popup.Controls.Add($filterBox)
+
+# Add URL: paste a URL to store it in the config (joins an existing socket / creates a new tab)
+$btnAddUrl = New-Object System.Windows.Forms.Button
+$btnAddUrl.Text = '+ Add'
+$btnAddUrl.Location = New-Object System.Drawing.Point(($panelW - 12 - 70), 50)
+$btnAddUrl.Size = New-Object System.Drawing.Size(70, 24)
+$btnAddUrl.FlatStyle = 'Flat'
+$btnAddUrl.FlatAppearance.BorderSize = 0
+$btnAddUrl.BackColor = [System.Drawing.Color]::FromArgb(72, 136, 230)
+$btnAddUrl.ForeColor = [System.Drawing.Color]::White
+$btnAddUrl.Font = $script:fontSmall
+$btnAddUrl.Cursor = [System.Windows.Forms.Cursors]::Hand
+$popup.Controls.Add($btnAddUrl)
 
 # Status line (a thin strip below the filter box)
 $script:statusLabel = New-Object System.Windows.Forms.Label
@@ -1306,10 +1522,39 @@ function Fit-StatusLabel {
 # Dynamic height: the form height follows the number of visible rows of the current page, everything is
 # expanded and nothing scrolls; the bottom edge is locked while it changes, so the tab strip stays put and the mouse never has to move
 #------------------------------------------------------------
+# Current page content height under the filter term: returns @{ h; hAll; matched }
+#   When the filter term is not empty and the current page has zero matches, h falls back to hAll
+#   (keeps the form height, no collapse to a slit)
+function Get-FitPageHeight {
+    param($Flow, [string]$Q)
+    $res = @{ h = 0; hAll = 0; matched = 0 }
+    if ($null -eq $Flow) { return $res }
+    $pad = $Flow.Padding.Top + $Flow.Padding.Bottom
+    $hAll = $pad
+    $h = $pad
+    $matched = 0
+    $empty = [string]::IsNullOrWhiteSpace($Q)
+    # Count with the filter predicate (Control.Visible is not usable: before the window is shown, or on an inactive page, the effective visibility is always false)
+    foreach ($r in $Flow.Controls) {
+        if ($r -isnot [System.Windows.Forms.Panel]) { continue }
+        $item = $r.Tag.item
+        $rh = $r.Height + $r.Margin.Top + $r.Margin.Bottom
+        $hAll += $rh
+        if ($empty -or ($item.name -like "*$Q*") -or ((Get-ItemUrl -Item $item) -like "*$Q*")) {
+            $h += $rh
+            $matched++
+        }
+    }
+    $res.hAll = $hAll
+    $res.matched = $matched
+    if (-not $empty -and $matched -eq 0) { $res.h = $hAll } else { $res.h = $h }
+    return $res
+}
+
 function Fit-PopupToTab {
     try {
-                Fit-StatusLabel   # the status line first adapts to its text, only then is topChrome accurate
-                # Measure the real row content height (row height + margin + panel padding), do not trust a hard coded formula
+        Fit-StatusLabel   # the status line first adapts to its text, only then is topChrome accurate
+        # Measure the real row content height (row height + margin + panel padding), do not trust a hard coded formula
         $q = ''
         try { $q = $filterBox.Text.Trim() } catch { }
         $contentH = 120
@@ -1317,35 +1562,38 @@ function Fit-PopupToTab {
         if ($pagesArr.Count -gt 0 -and $script:selIndex -lt $pagesArr.Count) {
             $flow = $pagesArr[$script:selIndex].flow
             if ($flow) {
-                $h = 0
-                $found = $false
-                                # Count with the filter predicate (Control.Visible is not usable: before the window is shown, or on an inactive page, the effective visibility is always false)
-                $found = $true
-                $h += $flow.Padding.Top + $flow.Padding.Bottom
-                foreach ($r in $flow.Controls) {
-                    if ($r -isnot [System.Windows.Forms.Panel]) { continue }
-                    $item = $r.Tag.item
-                    $match = [string]::IsNullOrWhiteSpace($q) -or ($item.name -like "*$q*") -or ((Get-ItemUrl -Item $item) -like "*$q*")
-                    if ($match) { $h += $r.Height + $r.Margin.Top + $r.Margin.Bottom }
-                }
-                if ($found) { $contentH = $h }
+                $m = Get-FitPageHeight -Flow $flow -Q $q
+                if ($m.h -gt 0) { $contentH = $m.h }
             }
         }
-                $topChrome = 80 + $statusLabel.Height   # header 42 + filter box + status line (self sizing) + 2px
-                # Measure the slanted strip height from the rotated label bounding box, so long names never wrap
+        $topChrome = 80 + $statusLabel.Height   # header 42 + filter box + status line (height adapts) + 2px
+        # Slanted tab strip height measured for real (bounding box of the rotated labels), so long names never wrap ugly
         $tabStrip = 28
         try {
             Update-TabStripLayout
             if ($script:tabStripH -gt 0 -and $script:tabStripH -lt 200) { $tabStrip = $script:tabStripH }
         } catch { }
-                $pagePadV = 4      # page vertical padding (2+2)
-                # Grow with the content, there is no hard upper bound
+        $pagePadV = 4      # page Padding vertical (2+2)
+        $hostMinH = 40     # minimum page area height (breathing room above and below a row)
+        # Grow with the content, no fixed upper bound
         $needH = $topChrome + $pagePadV + $contentH + $tabStrip
         if ($needH -lt 190) { $needH = 190 }
-                # Safety clamp: never grow taller than the screen work area (no matter how much content there is)
+        # When the page area is clamped to its minimum the form has to grow with it: otherwise the
+        # slanted strip is pushed past the bottom edge of the form and a filter with zero matches
+        # collapses the whole window, cutting the tabs off (the shrinking window bug)
+        $hostH = $needH - $topChrome - $tabStrip
+        if ($hostH -lt $hostMinH) {
+            $hostH = $hostMinH
+            $needH = $topChrome + $hostH + $tabStrip
+        }
+        # Safety clamp: the window height never exceeds the screen working area (no matter how much content there is)
         try {
             $maxH = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height - 24
-            if ($needH -gt $maxH) { $needH = $maxH }
+            if ($needH -gt $maxH) {
+                $needH = $maxH
+                $hostH = $needH - $topChrome - $tabStrip
+                if ($hostH -lt $hostMinH) { $hostH = $hostMinH }
+            }
         } catch { }
         $curH = $popup.ClientSize.Height
         if ($needH -ne $curH) {
@@ -1355,36 +1603,31 @@ function Fit-PopupToTab {
                 $popup.Location = New-Object System.Drawing.Point($popup.Left, ($bottomEdge - $popup.Height))
             }
         }
-                # The page area sits below the status line and the slanted strip sits at the bottom of the window,
-        $hostH = $needH - $topChrome - $tabStrip
-        if ($hostH -lt 40) { $hostH = 40 }
+        # Page area right below the status line, slanted strip flush with the window bottom: rows no longer share one control with the tab strip
         $script:pageHost.Height = $hostH
         $script:tabStrip.Top = $topChrome + $hostH
         $script:tabStrip.Height = $tabStrip
-                # so the rows and the tab strip no longer fight for the same control. Re-measure once the values are set:
-                # the available flow height versus the content height; a residual is corrected in place. The layout after
-                # handle creation / DPI scaling can differ from the one measured while building - the gap between the
+        # Measure once more after the layout: flow panel available height vs content height, fix the residual in place.
+        # Handle creation / DPI scaling can differ from the layout built while hidden - the space between the
+        # row list and the tab strip is exactly that kind of residual, so measure once more rather than leave a gap
         try {
             $pagesArr2 = @($script:pages)
             if ($pagesArr2.Count -gt 0 -and $script:selIndex -lt $pagesArr2.Count) {
                 $c = $pagesArr2[$script:selIndex].flow
                 if ($c) {
                     $popup.PerformLayout()
-                    $need2 = $c.Padding.Top + $c.Padding.Bottom
-                    foreach ($r in $c.Controls) {
-                        if ($r -isnot [System.Windows.Forms.Panel]) { continue }
-                        $item = $r.Tag.item
-                        $match = [string]::IsNullOrWhiteSpace($q) -or ($item.name -like "*$q*") -or ((Get-ItemUrl -Item $item) -like "*$q*")
-                        if ($match) { $need2 += $r.Height + $r.Margin.Top + $r.Margin.Bottom }
-                    }
+                    $need2 = (Get-FitPageHeight -Flow $c -Q $q).h
                     $delta = $need2 - $c.ClientSize.Height
                     if ($delta -ne 0) {
                         $needH += $delta
                         if ($needH -lt 190) { $needH = 190 }
+                        $hostH = $needH - $topChrome - $tabStrip
+                        if ($hostH -lt $hostMinH) {
+                            $hostH = $hostMinH
+                            $needH = $topChrome + $hostH + $tabStrip
+                        }
                         $bottomEdge = $popup.Location.Y + $popup.Height
                         $popup.ClientSize = New-Object System.Drawing.Size($panelW, $needH)
-                        $hostH = $needH - $topChrome - $tabStrip
-                        if ($hostH -lt 40) { $hostH = 40 }
                         $script:pageHost.Height = $hostH
                         $script:tabStrip.Top = $topChrome + $hostH
                         if ($popup.Visible) {
@@ -1966,6 +2209,196 @@ function Show-ChipValueDialog {
 }
 
 #------------------------------------------------------------
+# Add URL dialog: paste a URL -> pre-check (length / duplicate / socket) -> write back to config.json
+#   Shared script blocks + sender.FindForm() to reach the dialog (do not use GetNewClosure here either)
+#------------------------------------------------------------
+function Update-AddUrlDialog {
+    param($Dlg)
+    if ($null -eq $Dlg -or $null -eq $Dlg.Tag) { return }
+    $tb = $Dlg.Tag.box
+    $info = $Dlg.Tag.infoLbl
+    $saveBtn = $Dlg.Tag.saveBtn
+    $plan = Get-AddUrlPlan -RawUrl $tb.Text -Config $script:cfg
+    $Dlg.Tag.plan = $plan
+    $lenText = ([string]$plan.rawLength + ' / ' + [string]$script:maxAddUrlLength + ' chars')
+    if (-not $plan.ok) {
+        $info.ForeColor = $script:colors.Red
+        if ($plan.rawLength -eq 0) {
+            $info.Text = 'Paste a full URL, for example http://localhost:8080/api/run?x=1' + "`n" + 'Length: ' + $lenText
+        } else {
+            $info.Text = $plan.error + "`n" + 'Length: ' + $lenText
+        }
+        $saveBtn.Enabled = $false
+        return
+    }
+    $tabCount = @($script:cfg.tabs).Count
+    if ($plan.tabMode -eq 'existing') {
+        $tabDesc = 'joins the existing tab [' + $plan.tabName + ']'
+    } else {
+        $tabDesc = 'new tab [' + $plan.tabName + '] (sockets ' + $tabCount + ' -> ' + ($tabCount + 1) + ' / ' + $script:maxSockets + ')'
+    }
+    $pCount = @($plan.params).Count
+    $pDesc = 'none'
+    if ($pCount -gt 0) {
+        $keys = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($pp in @($plan.params)) { [void]$keys.Add([string]$pp.key) }
+        $pDesc = $keys -join ', '
+        if ($pDesc.Length -gt 76) { $pDesc = $pDesc.Substring(0, 76) + '...' }
+    }
+    $lines = @(
+        'Method: GET - Name: ' + $plan.name,
+        'Socket: ' + $plan.socket + ' -> ' + $tabDesc,
+        'Params (' + $pCount + '): ' + $pDesc,
+        'Length: ' + $lenText
+    )
+    $info.ForeColor = $script:colors.Green
+    $info.Text = ($lines -join "`n")
+    $saveBtn.Enabled = $true
+}
+
+function Invoke-AddUrlCommit {
+    param($Dlg)
+    if ($null -eq $Dlg -or $null -eq $Dlg.Tag) { return }
+    $plan = Get-AddUrlPlan -RawUrl $Dlg.Tag.box.Text -Config $script:cfg
+    $Dlg.Tag.plan = $plan
+    if (-not $plan.ok) { Update-AddUrlDialog -Dlg $Dlg; return }
+    try {
+        $tab = Add-UrlItemToConfig -Config $script:cfg -Plan $plan
+        if ($null -eq $tab) { return }
+        Save-Config
+    } catch {
+        # Writing to disk failed: roll the in-memory config back
+        try { Reload-Config } catch { }
+        $Dlg.Tag.infoLbl.ForeColor = $script:colors.Red
+        $Dlg.Tag.infoLbl.Text = 'Failed to write the config: ' + $_.Exception.Message
+        return
+    }
+    $Dlg.Tag.addedSocket = [string]$plan.socket
+    $Dlg.Tag.addedName = [string]$plan.name
+    $Dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $Dlg.Close()
+}
+
+# Shared script blocks (never GetNewClosure)
+$script:addUrlChanged = {
+    param($s, $e)
+    try {
+        $dlg = $s.FindForm()
+        if ($dlg -and $dlg.Tag -and $dlg.Tag.box) { Update-AddUrlDialog -Dlg $dlg }
+    } catch { }
+}
+$script:addUrlSaveClick = {
+    param($s, $e)
+    try {
+        $dlg = $s.FindForm()
+        if ($dlg) { Invoke-AddUrlCommit -Dlg $dlg }
+    } catch { }
+}
+$script:addUrlKeyDown = {
+    param($s, $e)
+    try {
+        # A multiline text box swallows Enter, so Enter is handled here as "Add & save"
+        if ($e.KeyCode -ne [System.Windows.Forms.Keys]::Enter) { return }
+        $e.SuppressKeyPress = $true
+        if ($s.Tag -and $s.Tag.saveBtn -and $s.Tag.saveBtn.Enabled) { Invoke-AddUrlCommit -Dlg $s }
+    } catch { }
+}
+
+function New-AddUrlDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Add URL'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.TopMost = $true
+    $dlg.Font = $script:fontMain
+    $dlg.ClientSize = New-Object System.Drawing.Size(420, 234)
+    $dlg.KeyPreview = $true
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = 'Paste a URL (GET by default); it joins a socket tab automatically; duplicates / oversized URLs are rejected'
+    $hint.Location = New-Object System.Drawing.Point(12, 10)
+    $hint.Size = New-Object System.Drawing.Size(396, 18)
+    $hint.Font = $script:fontSmall
+    $hint.ForeColor = $script:colors.Gray
+    $dlg.Controls.Add($hint)
+
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Location = New-Object System.Drawing.Point(12, 32)
+    $box.Size = New-Object System.Drawing.Size(396, 58)
+    $box.Multiline = $true
+    $box.WordWrap = $false
+    $box.ScrollBars = 'Vertical'
+    $box.Font = $script:fontSmall
+    $dlg.Controls.Add($box)
+
+    $infoLbl = New-Object System.Windows.Forms.Label
+    $infoLbl.Location = New-Object System.Drawing.Point(12, 98)
+    $infoLbl.Size = New-Object System.Drawing.Size(396, 84)
+    $infoLbl.Font = $script:fontSmall
+    $infoLbl.BackColor = [System.Drawing.Color]::White
+    $infoLbl.BorderStyle = 'FixedSingle'
+    $infoLbl.Padding = New-Object System.Windows.Forms.Padding(6, 4, 6, 4)
+    $dlg.Controls.Add($infoLbl)
+
+    $saveBtn = New-Object System.Windows.Forms.Button
+    $saveBtn.Text = 'Add & save'
+    $saveBtn.Location = New-Object System.Drawing.Point(196, 192)
+    $saveBtn.Size = New-Object System.Drawing.Size(110, 30)
+    $saveBtn.Enabled = $false
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = 'Cancel'
+    $cancelBtn.Location = New-Object System.Drawing.Point(318, 192)
+    $cancelBtn.Size = New-Object System.Drawing.Size(90, 30)
+
+    $dlg.Controls.Add($saveBtn)
+    $dlg.Controls.Add($cancelBtn)
+    $dlg.CancelButton = $cancelBtn
+
+    $dlg.Tag = @{
+        box = $box; infoLbl = $infoLbl; saveBtn = $saveBtn; cancelBtn = $cancelBtn
+        plan = $null; addedSocket = ''; addedName = ''
+    }
+    $box.Add_TextChanged($script:addUrlChanged)
+    $saveBtn.Add_Click($script:addUrlSaveClick)
+    $dlg.Add_KeyDown($script:addUrlKeyDown)
+    Update-AddUrlDialog -Dlg $dlg
+    return $dlg
+}
+
+function Show-AddUrlDialog {
+    $script:menuOpen = $true   # keep the popup visible when the panel Deactivate fires
+    $dlg = $null
+    $ok = $false
+    $addedSocket = ''
+    $addedName = ''
+    try {
+        $dlg = New-AddUrlDialog
+        $dr = $dlg.ShowDialog()
+        $ok = ($dr -eq [System.Windows.Forms.DialogResult]::OK)
+        $addedSocket = [string]$dlg.Tag.addedSocket
+        $addedName = [string]$dlg.Tag.addedName
+    } finally {
+        $script:menuOpen = $false
+        if ($dlg -ne $null) { try { $dlg.Dispose() } catch { } }
+    }
+    if ($ok) {
+        try {
+            $allTabs = @($script:cfg.tabs)
+            for ($i = 0; $i -lt $allTabs.Count; $i++) {
+                if ([string]$allTabs[$i].name -ieq $addedSocket) { $script:selIndex = $i; break }
+            }
+            Build-Tabs
+            if ($filterBox.Text -ne '') { $filterBox.Text = '' }
+            $script:statusLabel.Text = (' Added: ' + $addedName + ' -> ' + $addedSocket + ' - ' + $allTabs.Count + ' sockets')
+            $script:statusLabel.ForeColor = $script:colors.Green
+        } catch { }
+    }
+}
+
+#------------------------------------------------------------
 # Row rendering: one page per socket, each page holds one flow layout list, the page background = the configured colour
 #   The pages live in pageHost (only one page is shown at a time), the slanted strip only selects
 #------------------------------------------------------------
@@ -2162,6 +2595,10 @@ $script:btnAbort.Add_Click({
     [void](Cancel-PendingRequests)
 })
 
+$btnAddUrl.Add_Click({
+    try { Show-AddUrlDialog } catch { }
+})
+
 $btnCfg.Add_Click({
     try {
         if (-not (Test-Path -LiteralPath $ConfigPath)) {
@@ -2241,6 +2678,7 @@ $script:notify.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpenP = New-Object System.Windows.Forms.ToolStripMenuItem('Open panel')
+$miAddUrl = New-Object System.Windows.Forms.ToolStripMenuItem('Add URL...')
 $miSendAll = New-Object System.Windows.Forms.ToolStripMenuItem('Send all')
 $miReload = New-Object System.Windows.Forms.ToolStripMenuItem('Reload config')
 $miEditCfg = New-Object System.Windows.Forms.ToolStripMenuItem('Edit config file')
@@ -2249,6 +2687,7 @@ $miAuto.CheckOnClick = $true
 $miSep = New-Object System.Windows.Forms.ToolStripSeparator
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem('Exit')
 $menu.Items.Add($miOpenP) | Out-Null
+$menu.Items.Add($miAddUrl) | Out-Null
 $menu.Items.Add($miSendAll) | Out-Null
 $menu.Items.Add($miReload) | Out-Null
 $menu.Items.Add($miEditCfg) | Out-Null
@@ -2258,6 +2697,7 @@ $menu.Items.Add($miExit) | Out-Null
 $menu.Add_Opening({ $miAuto.Checked = (Test-Path -LiteralPath $lnkPath) })
 
 $miOpenP.Add_Click({ try { Show-Popup } catch { } })
+$miAddUrl.Add_Click({ try { Show-Popup; Show-AddUrlDialog } catch { } })
 $miReload.Add_Click({
     try {
         Reload-Config
@@ -2414,6 +2854,21 @@ if ($SelfTest) {
                 if (-not $foundFlow -and ($pg.name -ne '(empty config)')) { Write-Output ('FITEXACT : FAILED (tab' + $ti + ' no flow panel)'); exit 1 }
     }
     Write-Output ('FITEXACT : ok (' + ($slackList -join ' ') + ')')
+    # Filter with zero matches: the form must not shrink and the slanted strip must not be clipped off the bottom edge (regression guard for the shrinking window bug)
+    if (@($script:pages).Count -ge 1) {
+        Select-Tab 0
+        Fit-PopupToTab
+        $hBefore = $popup.ClientSize.Height
+        $filterBox.Text = 'zzz_no_such_item_zzz'
+        Fit-PopupToTab
+        $hAfter = $popup.ClientSize.Height
+        if ($hAfter -ne $hBefore) { Write-Output ('FILTER : FAILED (window resized on no-match: ' + $hBefore + ' -> ' + $hAfter + ')'); exit 1 }
+        if ($script:tabStrip.Bottom -gt $popup.ClientSize.Height) { Write-Output ('FILTER : FAILED (tab strip clipped: ' + $script:tabStrip.Bottom + ' > ' + $popup.ClientSize.Height + ')'); exit 1 }
+        $filterBox.Text = ''
+        Fit-PopupToTab
+        if ($popup.ClientSize.Height -ne $hBefore) { Write-Output ('FILTER : FAILED (height not restored: ' + $popup.ClientSize.Height + ' != ' + $hBefore + ')'); exit 1 }
+        Write-Output ('FILTER : ok (no-match keeps ' + $hBefore + 'px)')
+    }
         # ---- Parameter model assertions ----
         # 1) query parse / rebuild round trip (the comma idiom prevents unrolling of the function's return value; assign normally, do not wrap in @())
     $rt = ConvertFrom-QueryString -Query 'a=1&b=2&c='
@@ -2600,6 +3055,86 @@ if ($SelfTest) {
     $statusLabel.Text = $origStatus
     Fit-PopupToTab
     Write-Output ('STATUS : ok (wrap=' + $hWrap + 'px)')
+    # 9) Add URL: length cap / duplicate detection (same endpoint, different parameters) / socket merge / 7 socket cap
+    $fakeTabs = @(
+        [pscustomobject]@{ name = 'localhost:8050'; color = '#E8F1FF'; items = @(
+            [pscustomobject]@{ name = 'reload handler'; method = 'GET'; url = 'http://localhost:8050/handler_reload'; base = 'http://localhost:8050/handler_reload'; socket = 'localhost:8050'; params = @() }
+        ) },
+        [pscustomobject]@{ name = 'api.example.com'; color = '#E8FBFB'; items = @(
+            [pscustomobject]@{ name = 'get'; method = 'GET'; url = 'api.example.com/x'; base = 'api.example.com/x'; socket = 'api.example.com'; params = @() },
+            [pscustomobject]@{ name = 'items'; method = 'GET'; url = 'https://api.example.com/a/items'; base = 'https://api.example.com/a/items'; socket = 'api.example.com'; params = @() }
+        ) }
+    )
+    $fakeCfg = [pscustomobject]@{ tabs = $fakeTabs }
+    # 9a) an oversized URL (a base64 image parameter, say) must be rejected
+    $longPlan = Get-AddUrlPlan -RawUrl ('https://httpbin.org/get?img=' + ('A' * 2100)) -Config $fakeCfg
+    if ($longPlan.ok -or $longPlan.error -notlike '*too long*') { Write-Output ('ADDURL : FAILED (long URL not rejected: ' + $longPlan.error + ')'); exit 1 }
+    # 9b) blank / space / non http scheme rejected
+    if ((Get-AddUrlPlan -RawUrl '   ' -Config $fakeCfg).ok) { Write-Output 'ADDURL : FAILED (blank accepted)'; exit 1 }
+    if ((Get-AddUrlPlan -RawUrl 'ftp://example.com/x' -Config $fakeCfg).ok) { Write-Output 'ADDURL : FAILED (ftp accepted)'; exit 1 }
+    if ((Get-AddUrlPlan -RawUrl 'https://a.com/x y' -Config $fakeCfg).ok) { Write-Output 'ADDURL : FAILED (space accepted)'; exit 1 }
+    # 9c) same base, different parameters -> duplicate error (also for existing rows without a scheme)
+    $dupPlan = Get-AddUrlPlan -RawUrl 'http://localhost:8050/handler_reload?foo=bar' -Config $fakeCfg
+    if ($dupPlan.ok -or $dupPlan.error -notlike '*Already configured*') { Write-Output ('ADDURL : FAILED (duplicate not caught: ' + $dupPlan.error + ')'); exit 1 }
+    $dupPlan2 = Get-AddUrlPlan -RawUrl 'https://api.example.com/x?k=1' -Config $fakeCfg
+    if ($dupPlan2.ok) { Write-Output 'ADDURL : FAILED (scheme-less base not deduped)'; exit 1 }
+    # 9d) existing socket -> joins the existing tab; query split into params; GET by default; name from the last path segment
+    $planExist = Get-AddUrlPlan -RawUrl 'http://localhost:8050/new_path?a=1&b=2' -Config $fakeCfg
+    if (-not $planExist.ok) { Write-Output ('ADDURL : FAILED (existing socket plan: ' + $planExist.error + ')'); exit 1 }
+    if ($planExist.tabMode -ne 'existing' -or $planExist.tabIndex -ne 0 -or $planExist.socket -ne 'localhost:8050') { Write-Output 'ADDURL : FAILED (existing socket match)'; exit 1 }
+    if (@($planExist.params).Count -ne 2 -or $planExist.params[0].key -ne 'a' -or $planExist.params[0].value -ne '1') { Write-Output 'ADDURL : FAILED (param parse)'; exit 1 }
+    if ($planExist.name -ne 'new_path') { Write-Output ('ADDURL : FAILED (name derive: ' + $planExist.name + ')'); exit 1 }
+    # 9e) new socket -> new tab; host / scheme lower cased, default port dropped
+    $planNew = Get-AddUrlPlan -RawUrl 'HTTPS://NEW.Example.com:443/v1/run?id=7' -Config $fakeCfg
+    if (-not $planNew.ok -or $planNew.tabMode -ne 'new' -or $planNew.socket -ne 'new.example.com' -or $planNew.base -ne 'https://new.example.com/v1/run') {
+        Write-Output ('ADDURL : FAILED (new socket: ' + $planNew.error + ' / ' + $planNew.base + ' / ' + $planNew.socket + ')'); exit 1
+    }
+    # 9f) duplicate name inside the same tab -> numbered suffix
+    $planDupName = Get-AddUrlPlan -RawUrl 'https://api.example.com/b/items' -Config $fakeCfg
+    if (-not $planDupName.ok -or $planDupName.name -ne 'items (2)') { Write-Output ('ADDURL : FAILED (name dedupe: ' + $planDupName.name + ')'); exit 1 }
+    # 9g) 7 socket cap: a new socket is rejected, an existing socket still works
+    $sevenTabs = @()
+    for ($si2 = 1; $si2 -le 7; $si2++) {
+        $sevenTabs += [pscustomobject]@{ name = ('host' + $si2 + '.test'); color = '#E8F1FF'; items = @() }
+    }
+    $sevenCfg = [pscustomobject]@{ tabs = $sevenTabs }
+    $overPlan = Get-AddUrlPlan -RawUrl 'https://newhost.test/x' -Config $sevenCfg
+    if ($overPlan.ok -or $overPlan.error -notlike '*cap*') { Write-Output ('ADDURL : FAILED (socket cap not enforced: ' + $overPlan.error + ')'); exit 1 }
+    $inPlan = Get-AddUrlPlan -RawUrl 'https://host1.test/x' -Config $sevenCfg
+    if (-not $inPlan.ok -or $inPlan.tabMode -ne 'existing') { Write-Output 'ADDURL : FAILED (existing socket should still work at cap)'; exit 1 }
+    # 9h) write: append to an existing tab / create a new tab (fresh colour)
+    $workCfg = [pscustomobject]@{ tabs = @(
+        [pscustomobject]@{ name = 'localhost:8050'; color = '#E8F1FF'; items = @() }
+    ) }
+    $wPlan1 = Get-AddUrlPlan -RawUrl 'http://localhost:8050/api/ping?token=abc' -Config $workCfg
+    $wTab1 = Add-UrlItemToConfig -Config $workCfg -Plan $wPlan1
+    if (@($workCfg.tabs).Count -ne 1 -or @($wTab1.items).Count -ne 1) { Write-Output 'ADDURL : FAILED (append to existing tab)'; exit 1 }
+    if (([string](@($wTab1.items)[0].method)) -ne 'GET') { Write-Output 'ADDURL : FAILED (new item must default to GET)'; exit 1 }
+    if (@(@($wTab1.items)[0].params)[0].key -ne 'token' -or @(@($wTab1.items)[0].params)[0].value -ne 'abc') { Write-Output 'ADDURL : FAILED (params stored)'; exit 1 }
+    $wPlan2 = Get-AddUrlPlan -RawUrl 'https://second.example/v2/deploy' -Config $workCfg
+    $wTab2 = Add-UrlItemToConfig -Config $workCfg -Plan $wPlan2
+    if (@($workCfg.tabs).Count -ne 2 -or ([string](@($workCfg.tabs)[1].name)) -ne 'second.example') { Write-Output 'ADDURL : FAILED (new tab not created)'; exit 1 }
+    if ([string]$wTab2.color -notmatch '^#[0-9A-Fa-f]{6}$' -or [string]$wTab2.color -ieq '#E8F1FF') { Write-Output ('ADDURL : FAILED (new tab color: ' + $wTab2.color + ')'); exit 1 }
+    if (@($script:tabPalette).Count -lt $script:maxSockets) { Write-Output 'ADDURL : FAILED (palette smaller than socket cap)'; exit 1 }
+    # 9i) dialog: empty input disables save; a valid URL enables it; an oversized one disables it (swap in fakeCfg temporarily, the real config is untouched)
+    $savedCfg = $script:cfg
+    try {
+        $script:cfg = $fakeCfg
+        $adlg = New-AddUrlDialog
+        if ($null -eq $adlg.Tag.box -or $adlg.Tag.saveBtn.Enabled) { Write-Output 'ADDURL : FAILED (dialog should start disabled)'; exit 1 }
+        $adlg.Tag.box.Text = 'http://localhost:8050/added/ping?x=1'
+        if (-not $adlg.Tag.saveBtn.Enabled) { Write-Output 'ADDURL : FAILED (dialog did not validate)'; exit 1 }
+        $adlg.Tag.box.Text = 'https://httpbin.org/get?x=' + ('B' * 2100)
+        if ($adlg.Tag.saveBtn.Enabled) { Write-Output 'ADDURL : FAILED (dialog allowed long URL)'; exit 1 }
+        $adlg.Dispose()
+    } finally {
+        $script:cfg = $savedCfg
+    }
+    # 9j) entry button: present, inside the panel, does not overlap the filter box
+    if ($null -eq $btnAddUrl) { Write-Output 'ADDURL : FAILED (missing add button)'; exit 1 }
+    if ($btnAddUrl.Right -gt ($panelW - 4)) { Write-Output 'ADDURL : FAILED (add button overflows panel)'; exit 1 }
+    if ($filterBox.Right -gt $btnAddUrl.Left) { Write-Output 'ADDURL : FAILED (filter box overlaps add button)'; exit 1 }
+    Write-Output 'ADDURL : ok'
     Write-Output 'PARAM : ok'
     Write-Output "SELFTEST OK"
     try { $script:pool.Close() } catch { }
