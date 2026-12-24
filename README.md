@@ -1,12 +1,14 @@
 # TapReq
 
-A lightweight, zero-dependency HTTP request tester that lives in the Windows system tray. Click a row to fire a request, see the status code and latency immediately, and never open a browser tab again.
+**TapReq was born from a small but constant annoyance:** when you trigger a feature, kick off a job, or debug an endpoint by hitting a URL, you end up bouncing between browser tabs and bookmarks all day. Open a new tab, hunt for the right bookmark, edit a query parameter in the address bar, hit reload, close the tab, then do it all over again for the next request. It is a lot of clicking for something that should take one keystroke.
+
+TapReq puts those URLs one click (or one hotkey) away in the Windows system tray. Click a row to fire the request, see the status code and latency immediately, and skip the browser entirely.
 
 Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, no runtime. Copy the folder anywhere and it just works.
 
 ## Features
 
-- **Tray-resident** — left-click the icon to pop up the panel; click outside to dismiss it (QQ style), or press the global hotkey `Ctrl+Alt+G`.
+- **Tray-resident** — left-click the icon to pop up the panel; clicking anywhere outside dismisses it. You can also use the global hotkey `Ctrl+Alt+G`.
 - **Slanted socket tabs** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, `127.0.0.1:8080`, ...) in a custom-drawn, single-row angled tab strip. The active tab blends into its page background.
 - **One-click send** — requests run in a background runspace pool, so the UI never blocks. Each row shows a green/red result plus elapsed time.
 - **Abort in-flight requests** — a red `Abort` button appears in the header while requests are pending; clicking it aborts the underlying HTTP connections immediately instead of waiting for the timeout. Clicking a busy row aborts just that request (status shows `Aborted`).
