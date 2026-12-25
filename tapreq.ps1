@@ -5,8 +5,8 @@
     Fire requests with one click from the taskbar corner without opening a browser window.
 
 .DESCRIPTION
-    The tray icon stays resident. Left-click pops up a compact panel (click outside to
-    dismiss it, QQ style), or press the global hotkey Ctrl+Alt+G.
+    The tray icon stays resident. Left-click pops up a compact panel (clicking anywhere outside
+    dismisses it), or press the global hotkey Ctrl+Alt+G.
     Clicking a row sends an HTTP request; requests run in a background runspace pool,
     so the UI never freezes. Response bodies are intentionally not displayed - only the
     status code and elapsed time are reported, on each row and in a summary strip.
@@ -230,6 +230,76 @@ $script:DefaultConfigJson = @'
           "params": [
             { "key": "verbose", "value": "1", "hot": true, "options": ["0", "1"] }
           ]
+        }
+      ]
+    },
+    {
+      "name": "postman-echo.com",
+      "color": "#F3E8FF",
+      "items": [
+        {
+          "name": "Echo GET",
+          "method": "GET",
+          "url": "https://postman-echo.com/get",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "foo", "value": "bar", "hot": true, "options": ["bar", "tapreq", "demo"] }
+          ]
+        },
+        {
+          "name": "Echo POST",
+          "method": "POST",
+          "url": "https://postman-echo.com/post",
+          "body": "{\"from\":\"tapreq\"}",
+          "headers": { "Content-Type": "application/json" },
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "dummyjson.com",
+      "color": "#FDE8E8",
+      "items": [
+        {
+          "name": "List products",
+          "method": "GET",
+          "url": "https://dummyjson.com/products",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "limit", "value": "10", "hot": true, "options": ["5", "10", "20"] }
+          ]
+        },
+        {
+          "name": "Create product",
+          "method": "POST",
+          "url": "https://dummyjson.com/products/add",
+          "body": "{\"title\":\"TapReq\"}",
+          "headers": { "Content-Type": "application/json" },
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "api.github.com",
+      "color": "#E8FBFB",
+      "items": [
+        {
+          "name": "Zen",
+          "method": "GET",
+          "url": "https://api.github.com/zen",
+          "body": "",
+          "headers": {},
+          "params": []
+        },
+        {
+          "name": "Get repo",
+          "method": "GET",
+          "url": "https://api.github.com/repos/octocat/Hello-World",
+          "body": "",
+          "headers": {},
+          "params": []
         }
       ]
     }
@@ -1239,20 +1309,65 @@ $script:pages = New-Object System.Collections.ArrayList   # @{ page; flow; name;
 $script:selIndex = 0
 $script:tabHover = -1
 $script:tabSlots = @()          # slanted label layout (filled by Update-TabStripLayout)
-$script:tabStripH = 100         # strip height (measured from the longest label)
+$script:tabStripH = 100         # strip height (measured from the rotated bounding box of the longest label)
 $script:slantAngle = 75.0       # slant angle (counter-clockwise; at 75 degrees a label is 46px wide, which fits ~7 sockets)
+$script:tabMode = 'slant'       # 'flat' = conventional horizontal tabs (when they fit in one row); 'slant' = rotated tabs
+$script:flatTabH = 30           # height of the conventional horizontal tab strip
 
 #------------------------------------------------------------
-# Slanted strip layout: the height of the strip comes from the rotated bounding box of the longest label, every slot gets the same width
-#   Counter-clockwise slant: the text runs up to the right, it starts at the bottom left and the top of the text box touches the top of the strip
-#   Anchor = top left of the text box; ay = strip top + tw*sin keeps the bounding box flush with the top, so all labels align
+# Tab strip layout (adaptive):
+#   Measure every label at its natural horizontal width. If all tabs fit on a single row inside the strip width,
+#   draw conventional horizontal tabs (height 30px). Only when they would overflow onto a second row do we switch
+#   to the slanted single-row strip (height = rotated bounding box of the longest label).
 #------------------------------------------------------------
 function Update-TabStripLayout {
     $script:tabSlots = @()
     $items = @($script:pages)
     $n = $items.Count
-    if ($n -eq 0) { $script:tabStripH = 28; return }
+    if ($n -eq 0) { $script:tabStripH = 28; $script:tabMode = 'flat'; return }
     $stripW = $panelW - 16
+    $fnt = $script:fontSmall
+
+    # Measure natural horizontal widths first - this decides which mode we use
+    $measured = @()
+    foreach ($it in $items) {
+        $sz = [System.Windows.Forms.TextRenderer]::MeasureText([string]$it.name, $fnt)
+        $tw = [float]($sz.Width + 3)
+        $th = [float]$sz.Height
+        if ($tw -lt 10) { $tw = [float]10 }
+        # 24px on the left (padding + colour chip) + 10px breathing room on the right
+        $natW = [int][Math]::Max(48, [Math]::Ceiling($tw) + 34)
+        $measured += , @{ name = [string]$it.name; tw = $tw; th = $th; natW = $natW; color = $it.color }
+    }
+
+    $flatPadX = 4
+    $flatAvail = $stripW - 2 * $flatPadX
+    $natSum = 0
+    foreach ($m in $measured) { $natSum += $m.natW }
+
+    if ($natSum -le $flatAvail) {
+        $script:tabMode = 'flat'
+        $script:tabStripH = $script:flatTabH
+        $x = $flatPadX
+        for ($i = 0; $i -lt $n; $i++) {
+            $m = $measured[$i]
+            $tx = $x + 24
+            $ty = [int][Math]::Floor(($script:flatTabH - $m.th) / 2)
+            $script:tabSlots += , @{
+                index = $i; name = $m.name; textW = $m.tw; textH = $m.th
+                ax = $tx; ay = $ty; textX = $tx; textY = $ty
+                bboxW = [float]$m.natW; bboxH = [float]$script:flatTabH
+                bboxTop = [float]0; bboxBottom = [float]$script:tabStripH
+                slotX = $x; slotW = $m.natW
+                color = $m.color
+            }
+            $x += $m.natW
+        }
+        return
+    }
+
+    # Conventional tabs would wrap to a second row -> use the slanted single-row layout
+    $script:tabMode = 'slant'
     $ang = $script:slantAngle
     $rad = $ang * [Math]::PI / 180.0
     $cos = [float][Math]::Cos($rad)
@@ -1260,29 +1375,26 @@ function Update-TabStripLayout {
     $padX = 8; $padTop = 10; $padBottom = 6
     $slotW = [int][Math]::Floor(($stripW - 2 * $padX) / $n)
     if ($slotW -lt 36) { $slotW = 36 }
-    $fnt = $script:fontSmall
     $maxH = [float]0
     for ($i = 0; $i -lt $n; $i++) {
-        $nm = [string]$items[$i].name
-        $sz = [System.Windows.Forms.TextRenderer]::MeasureText($nm, $fnt)
-                $tw = [float]($sz.Width + 3)    # DrawString measures slightly wider than the real glyphs, so keep a margin
-        $th = [float]$sz.Height
-        if ($tw -lt 10) { $tw = [float]10 }
-                # Bounding box after the rotation (counter-clockwise: the text runs up to the right, the anchor is the top left of the text box)
+        $m = $measured[$i]
+        $tw = $m.tw; $th = $m.th
+        # Bounding box after the rotation (counter-clockwise: the text runs up to the right, the anchor is the top left of the text box)
         $bboxW = $tw * $cos + $th * $sin
         $bboxH = $tw * $sin + $th * $cos
         if ($bboxH -gt $maxH) { $maxH = $bboxH }
         $slotLeft = $padX + $i * $slotW
         $off = ($slotW - $bboxW) / 2
         if ($off -lt 2) { $off = [float]2 }
-                $ax = [float]($slotLeft + $off)             # centre the bounding box inside the slot
-                $ay = [float]($padTop + $tw * $sin)         # align the top of the bounding box with the top of the strip (the tail lifts)
+        $ax = [float]($slotLeft + $off)
+        $ay = [float]($padTop + $tw * $sin)
         $script:tabSlots += , @{
-            index = $i; name = $nm; textW = $tw; textH = $th
-            ax = $ax; ay = $ay; bboxW = $bboxW; bboxH = $bboxH
+            index = $i; name = $m.name; textW = $tw; textH = $th
+            ax = $ax; ay = $ay; textX = $ax; textY = $ay
+            bboxW = $bboxW; bboxH = $bboxH
             bboxTop = [float]($padTop); bboxBottom = [float]($ay + $th * $cos)
             slotX = $slotLeft; slotW = $slotW
-            color = $items[$i].color
+            color = $m.color
         }
     }
     $h = [int][Math]::Ceiling($maxH) + $padTop + $padBottom
@@ -1291,7 +1403,8 @@ function Update-TabStripLayout {
 }
 
 #------------------------------------------------------------
-# Slanted strip painting: the hover/active slot background + the rotated text + the colour chip at the start
+# Strip painting: branches on $script:tabMode (flat horizontal tabs vs slanted tabs).
+#   In both modes the active slot uses the socket's own background colour so it merges with the page above it.
 #   NOTE: this is a shared script block - do NOT use GetNewClosure (an empty module scope makes $script: lookups return $null)
 #------------------------------------------------------------
 $script:tabStripPaint = {
@@ -1300,19 +1413,58 @@ $script:tabStripPaint = {
         $g = $e.Graphics
         $g.SmoothingMode = 'AntiAlias'
         $g.Clear([System.Drawing.Color]::White)
+        $slots = @($script:tabSlots)
+        $h = $s.ClientSize.Height
         $linePen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 220, 220, 220), [float]1)
         $g.DrawLine($linePen, 0, 0, $s.ClientSize.Width, 0)
-        foreach ($t in @($script:tabSlots)) {
+
+        if ($script:tabMode -eq 'flat') {
+            # Conventional horizontal tabs
+            $sepPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 215, 215, 215), [float]1)
+            for ($k = 1; $k -lt $slots.Count; $k++) {
+                # Skip dividers that touch the active tab so it visually merges with its page
+                if ($slots[$k].index -ne $script:selIndex -and $slots[$k - 1].index -ne $script:selIndex) {
+                    $sx = [int]$slots[$k].slotX
+                    $g.DrawLine($sepPen, $sx, 7, $sx, ($h - 7))
+                }
+            }
+            $linePen.Dispose()
+            $sepPen.Dispose()
+            foreach ($t in $slots) {
+                $active = ($t.index -eq $script:selIndex)
+                $hover = ($t.index -eq $script:tabHover)
+                if ($active -or $hover) {
+                    $bgc = if ($active) { $t.color } else { [System.Drawing.Color]::FromArgb(255, 245, 245, 245) }
+                    $bgBrush = [System.Drawing.SolidBrush]::new($bgc)
+                    $y0 = if ($active) { 0 } else { 1 }
+                    $g.FillRectangle($bgBrush, [int]$t.slotX, $y0, [int]$t.slotW, ($h - $y0))
+                    $bgBrush.Dispose()
+                }
+                $fnt = if ($active) { $script:fontTiny } else { $script:fontSmall }
+                $txtCol = if ($active) { [System.Drawing.Color]::FromArgb(255, 30, 30, 30) } else { [System.Drawing.Color]::FromArgb(255, 100, 100, 100) }
+                $tBrush = [System.Drawing.SolidBrush]::new($txtCol)
+                $c = $t.color
+                $mk = [System.Drawing.Color]::FromArgb(255, [Math]::Max(0, [int]($c.R * 0.55)), [Math]::Max(0, [int]($c.G * 0.55)), [Math]::Max(0, [int]($c.B * 0.55)))
+                $mkBrush = [System.Drawing.SolidBrush]::new($mk)
+                $g.FillRectangle($mkBrush, ([int]$t.slotX + 10), [int]($t.textY + ($t.textH / 2) - 3), 8, 6)
+                $g.DrawString($t.name, $fnt, $tBrush, [float]$t.textX, [float]$t.textY)
+                $tBrush.Dispose()
+                $mkBrush.Dispose()
+            }
+            return
+        }
+
+        # Slanted tabs (counter-clockwise, text runs up to the right)
+        foreach ($t in $slots) {
             $active = ($t.index -eq $script:selIndex)
             $hover = ($t.index -eq $script:tabHover)
             if ($active -or $hover) {
-                                # The active slot uses the socket's own background colour (same as the page), so it merges with the page; the hover state stays a neutral grey
                 $bgc = if ($active) { $t.color } else { [System.Drawing.Color]::FromArgb(255, 245, 245, 245) }
                 $bgBrush = [System.Drawing.SolidBrush]::new($bgc)
                 $y0 = if ($active) { 0 } else { 1 }
-                $g.FillRectangle($bgBrush, [int]$t.slotX, $y0, [int]$t.slotW, ($s.ClientSize.Height - $y0))
+                $g.FillRectangle($bgBrush, [int]$t.slotX, $y0, [int]$t.slotW, ($h - $y0))
+                $bgBrush.Dispose()
             }
-                        # Rotated text: counter-clockwise slant, the text runs up to the right
             $fnt = if ($active) { $script:fontTiny } else { $script:fontSmall }
             $txtCol = if ($active) { [System.Drawing.Color]::FromArgb(255, 30, 30, 30) } else { [System.Drawing.Color]::FromArgb(255, 110, 110, 110) }
             $tBrush = [System.Drawing.SolidBrush]::new($txtCol)
@@ -1320,12 +1472,14 @@ $script:tabStripPaint = {
             $g.RotateTransform([float](0 - $script:slantAngle))
             $g.DrawString($t.name, $fnt, $tBrush, [float]0, [float]0)
             $g.ResetTransform()
-                        # Colour chip at the start (a small marker like in the reference image; a darker shade of the socket colour, glued to the first glyph)
             $c = $t.color
             $mk = [System.Drawing.Color]::FromArgb(255, [Math]::Max(0, [int]($c.R * 0.55)), [Math]::Max(0, [int]($c.G * 0.55)), [Math]::Max(0, [int]($c.B * 0.55)))
             $mkBrush = [System.Drawing.SolidBrush]::new($mk)
             $g.FillRectangle($mkBrush, [int]($t.ax - 6), [int]($t.ay + 1), 8, 5)
+            $tBrush.Dispose()
+            $mkBrush.Dispose()
         }
+        $linePen.Dispose()
     } catch { }
 }
 
@@ -1665,17 +1819,50 @@ function Update-TabTheme {
 }
 
 #------------------------------------------------------------
-# Parameter editor (reached with Shift+click or the pencil button)
-#   It edits a working copy; the item is only updated when "Send" is pressed, and "Save as new default" also writes back to config.json
+# Item editor (name + base URL + parameters; reached with Shift+click or the pencil button)
+#   It edits a working copy; clicking Send (or Ctrl+Enter) commits to the item, and Save / Enter commits and writes config.json without sending.
+#   Rename check: a duplicate name in the same socket, an empty name or >60 chars blocks saving live with a red hint.
 #   NOTE: every event handler shares one script block and reads the state from FindForm().Tag - no closures
 #------------------------------------------------------------
 $script:fontPencil = New-Object System.Drawing.Font('Segoe UI Symbol', 9)
+
+# Name validation: non-empty, length cap, no duplicate among sibling items in the same socket (ignores the item itself; trims spaces, case-insensitive)
+function Test-EditorItemName {
+    param($Item, [string]$Name)
+    $nm = ([string]$Name).Trim()
+    if ($nm -eq '') { return @{ ok = $false; msg = 'Name cannot be empty' } }
+    if ($nm.Length -gt 60) { return @{ ok = $false; msg = 'Name is too long (max 60 characters)' } }
+    # Prefer matching by object reference (exact); fall back to item.socket name if not found
+    $ownerTab = $null
+    foreach ($tab in @($script:cfg.tabs)) {
+        foreach ($it in @($tab.items)) {
+            if ([object]::ReferenceEquals($it, $Item)) { $ownerTab = $tab; break }
+        }
+        if ($ownerTab) { break }
+    }
+    if ($null -eq $ownerTab -and $Item.PSObject.Properties['socket'] -and $Item.socket) {
+        foreach ($tab in @($script:cfg.tabs)) {
+            if ([string]$tab.name -eq [string]$Item.socket) { $ownerTab = $tab; break }
+        }
+    }
+    if ($ownerTab) {
+        foreach ($sib in @($ownerTab.items)) {
+            if ($null -eq $sib -or [object]::ReferenceEquals($sib, $Item)) { continue }
+            $sibName = ([string]$sib.name).Trim()
+            if ($sibName.Equals($nm, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return @{ ok = $false; msg = ('An item named "' + $nm + '" already exists in socket "' + [string]$ownerTab.name + '" - please choose another name') }
+            }
+        }
+    }
+    return @{ ok = $true; name = $nm; msg = '' }
+}
 
 function Update-RowParamDisplay {
     param($Row)
     try {
         $tag = $Row.Tag
         $item = $tag.item
+        if ($tag.nameLbl) { $tag.nameLbl.Text = [string]$item.name }
         $tag.urlLbl.Text = Get-ItemUrl -Item $item
         if ($null -eq $tag.chips) { $tag.chips = New-Object System.Collections.ArrayList }
         foreach ($c in @($tag.chips)) { $Row.Controls.Remove($c); $c.Dispose() }
@@ -1720,6 +1907,21 @@ function Update-EditorPreview {
     param($Dlg)
     try {
         $st = $Dlg.Tag
+        # Live name pre-check: empty / too long / duplicate in socket shows a red hint and disables Save / Send / Open in browser
+        if ($st.nameBox) {
+            $nc = Test-EditorItemName -Item $st.item -Name $st.nameBox.Text
+            if (-not $nc.ok) {
+                $st.previewLbl.Text = $nc.msg
+                $st.previewLbl.ForeColor = $script:colors.Red
+                if ($st.sendBtn) { $st.sendBtn.Enabled = $false }
+                if ($st.openBtn) { $st.openBtn.Enabled = $false }
+                if ($st.saveBtn) { $st.saveBtn.Enabled = $false }
+                return
+            }
+            if ($st.sendBtn) { $st.sendBtn.Enabled = $true }
+            if ($st.openBtn) { $st.openBtn.Enabled = $true }
+            if ($st.saveBtn) { $st.saveBtn.Enabled = $true }
+        }
         $pairs = New-Object 'System.Collections.Generic.List[string]'
         foreach ($rp in @($st.rowsPanel.Controls)) {
             $t = $rp.Tag
@@ -1823,19 +2025,30 @@ $script:editorSend = {
     param($s, $e)
     try { Invoke-EditorSend -Dlg $s.FindForm() -ForceSave $false } catch { }
 }
+$script:editorSaveOnly = {
+    param($s, $e)
+    try { Invoke-EditorSend -Dlg $s.FindForm() -ForceSave $false -SaveOnly $true } catch { }
+}
 $script:editorOpenBrowser = {
     param($s, $e)
     try { Invoke-EditorSend -Dlg $s.FindForm() -ForceSave $false -OpenBrowser $true } catch { }
 }
 
 function Invoke-EditorSend {
-    param($Dlg, [bool]$ForceSave, [bool]$OpenBrowser = $false)
+    param($Dlg, [bool]$ForceSave, [bool]$OpenBrowser = $false, [bool]$SaveOnly = $false)
     $st = $Dlg.Tag
     $item = $st.item
     $row = $st.row
+    $nc = Test-EditorItemName -Item $item -Name $st.nameBox.Text
+    if (-not $nc.ok) {
+        $st.previewLbl.Text = $nc.msg
+        $st.previewLbl.ForeColor = $script:colors.Red
+        try { $st.nameBox.Focus() } catch { }
+        return
+    }
     $base = $st.baseBox.Text.Trim()
     if ($base -eq '') {
-                $st.previewLbl.Text = 'The base URL cannot be empty'
+        $st.previewLbl.Text = 'The base URL cannot be empty'
         $st.previewLbl.ForeColor = $script:colors.Red
         return
     }
@@ -1852,22 +2065,35 @@ function Invoke-EditorSend {
             enabled = [bool]$t.enChk.Checked; hot = $hot; options = $opts
         })
     }
+    $item.name = [string]$nc.name
     $item.base = $base
     $item.params = @($newParams.ToArray())
-    if ($ForceSave -or $st.saveChk.Checked) {
-        try { Save-Config } catch { }
+    if ($SaveOnly -or $ForceSave -or $st.saveChk.Checked) {
+        try {
+            Save-Config
+        } catch {
+            $st.previewLbl.Text = 'Failed to write config.json: ' + $_.Exception.Message
+            $st.previewLbl.ForeColor = $script:colors.Red
+            return
+        }
     }
     $Dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $Dlg.Close()
     if ($null -ne $row) {
         Update-RowParamDisplay -Row $row
         try { Fit-PopupToTab } catch { }
-        if ($OpenBrowser) {
-                        # Open in browser: commit the param values but do not send the request, hand it to the default browser
+        if ($SaveOnly) {
+            # Save-only (Enter / Save button): writes config and refreshes the row label, never sends a request
+            if ($script:statusLabel -ne $null) {
+                $script:statusLabel.Text = (' Saved: ' + [string]$item.name)
+                $script:statusLabel.ForeColor = $script:colors.Gray
+            }
+        } elseif ($OpenBrowser) {
+            # Open in browser: commit the param values but do not send the request, hand it to the default browser
             $u = Get-ItemUrl -Item $item
             try { Start-Process $u } catch { }
             if ($script:statusLabel -ne $null) {
-                                $script:statusLabel.Text = (' Opened in browser: ' + $u)
+                $script:statusLabel.Text = (' Opened in browser: ' + $u)
                 $script:statusLabel.ForeColor = $script:colors.Gray
             }
         } else {
@@ -1879,7 +2105,7 @@ function Invoke-EditorSend {
 function New-ParamEditorForm {
     param($Item, $Row)
     $dlg = New-Object System.Windows.Forms.Form
-        $dlg.Text = 'Edit parameters - ' + [string]$Item.name
+    $dlg.Text = 'Edit item - ' + [string]$Item.name
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
@@ -1887,82 +2113,117 @@ function New-ParamEditorForm {
     $dlg.TopMost = $true
     $dlg.Font = $script:fontMain
     $dlg.KeyPreview = $true
-    $dlg.ClientSize = New-Object System.Drawing.Size(540, 418)
+    $dlg.ClientSize = New-Object System.Drawing.Size(620, 462)
+
+    $lblName = New-Object System.Windows.Forms.Label
+    $lblName.Text = 'Name (must be unique within the same socket)'
+    $lblName.Location = New-Object System.Drawing.Point(12, 10)
+    $lblName.Size = New-Object System.Drawing.Size(596, 18)
+    $lblName.Font = $script:fontSmall
+    $lblName.ForeColor = $script:colors.Gray
+    $dlg.Controls.Add($lblName)
+
+    $nameBox = New-Object System.Windows.Forms.TextBox
+    $nameBox.Location = New-Object System.Drawing.Point(12, 30)
+    $nameBox.Size = New-Object System.Drawing.Size(596, 23)
+    $nameBox.Text = [string]$Item.name
 
     $lblBase = New-Object System.Windows.Forms.Label
-        $lblBase.Text = 'Base URL (the path can be edited; it is joined with the enabled params on send)'
-    $lblBase.Location = New-Object System.Drawing.Point(12, 10)
-    $lblBase.Size = New-Object System.Drawing.Size(516, 18)
+    $lblBase.Text = 'Base URL (the path can be edited; it is joined with the enabled params on send)'
+    $lblBase.Location = New-Object System.Drawing.Point(12, 54)
+    $lblBase.Size = New-Object System.Drawing.Size(596, 18)
     $lblBase.Font = $script:fontSmall
     $lblBase.ForeColor = $script:colors.Gray
     $dlg.Controls.Add($lblBase)
 
     $baseBox = New-Object System.Windows.Forms.TextBox
-    $baseBox.Location = New-Object System.Drawing.Point(12, 30)
-    $baseBox.Size = New-Object System.Drawing.Size(516, 23)
+    $baseBox.Location = New-Object System.Drawing.Point(12, 74)
+    $baseBox.Size = New-Object System.Drawing.Size(596, 23)
     $baseBox.Text = [string]$Item.base
 
     $rowsPanel = New-Object System.Windows.Forms.Panel
-    $rowsPanel.Location = New-Object System.Drawing.Point(12, 60)
-    $rowsPanel.Size = New-Object System.Drawing.Size(516, 216)
+    $rowsPanel.Location = New-Object System.Drawing.Point(12, 104)
+    $rowsPanel.Size = New-Object System.Drawing.Size(596, 216)
     $rowsPanel.AutoScroll = $true
     $rowsPanel.BorderStyle = 'FixedSingle'
 
+    # English labels are wider than Chinese ones: leave generous single-line room (checked in SelfTest via MeasureText)
     $addBtn = New-Object System.Windows.Forms.Button
-        $addBtn.Text = '+ Add parameter'
-    $addBtn.Location = New-Object System.Drawing.Point(12, 284)
-    $addBtn.Size = New-Object System.Drawing.Size(110, 28)
+    $addBtn.Text = '+ Add parameter'
+    $addBtn.Location = New-Object System.Drawing.Point(12, 328)
+    $addBtn.Size = New-Object System.Drawing.Size(148, 28)
 
     $previewLbl = New-Object System.Windows.Forms.Label
-    $previewLbl.Location = New-Object System.Drawing.Point(12, 318)
-    $previewLbl.Size = New-Object System.Drawing.Size(516, 38)
+    $previewLbl.Location = New-Object System.Drawing.Point(12, 362)
+    $previewLbl.Size = New-Object System.Drawing.Size(596, 38)
     $previewLbl.Font = $script:fontSmall
     $previewLbl.ForeColor = $script:colors.Gray
 
     $saveChk = New-Object System.Windows.Forms.CheckBox
-        $saveChk.Text = 'Save as new default (write back to config.json)'
-    $saveChk.Location = New-Object System.Drawing.Point(12, 362)
-    $saveChk.Size = New-Object System.Drawing.Size(220, 24)
+    $saveChk.Text = 'Write back to config.json on Send'
+    $saveChk.Location = New-Object System.Drawing.Point(170, 330)
+    $saveChk.Size = New-Object System.Drawing.Size(438, 24)
 
-        # Bottom button row: [Open in browser][Send][Cancel], keep at least 16px from the checkbox (they overlapped by 4px and covered the left edge of Send)
+    $hintLbl = New-Object System.Windows.Forms.Label
+    $hintLbl.Text = 'Enter = Save only'
+    $hintLbl.Location = New-Object System.Drawing.Point(12, 409)
+    $hintLbl.Size = New-Object System.Drawing.Size(120, 20)
+    $hintLbl.Font = $script:fontSmall
+    $hintLbl.ForeColor = $script:colors.Gray
+
+    # Bottom button row: [Open in browser][Save][Send][Cancel] - Save persists without sending; only Send fires the request
+    # Plain text on Open in browser: the globe glyph renders as a missing-character box under YaHei UI on some machines
     $openBtn = New-Object System.Windows.Forms.Button
-        $openBtn.Text = ([Char]::ConvertFromUtf32(0x1F310) + ' Open in browser')
-    $openBtn.Location = New-Object System.Drawing.Point(248, 360)
-    $openBtn.Size = New-Object System.Drawing.Size(112, 30)
+    $openBtn.Text = 'Open in browser'
+    $openBtn.Location = New-Object System.Drawing.Point(140, 404)
+    $openBtn.Size = New-Object System.Drawing.Size(156, 30)
+
+    $saveBtn = New-Object System.Windows.Forms.Button
+    $saveBtn.Text = 'Save'
+    $saveBtn.Location = New-Object System.Drawing.Point(304, 404)
+    $saveBtn.Size = New-Object System.Drawing.Size(96, 30)
 
     $sendBtn = New-Object System.Windows.Forms.Button
-        $sendBtn.Text = 'Send'
-    $sendBtn.Location = New-Object System.Drawing.Point(368, 360)
-    $sendBtn.Size = New-Object System.Drawing.Size(76, 30)
+    $sendBtn.Text = 'Send'
+    $sendBtn.Location = New-Object System.Drawing.Point(408, 404)
+    $sendBtn.Size = New-Object System.Drawing.Size(96, 30)
 
     $cancelBtn = New-Object System.Windows.Forms.Button
-        $cancelBtn.Text = 'Cancel'
-    $cancelBtn.Location = New-Object System.Drawing.Point(452, 360)
-    $cancelBtn.Size = New-Object System.Drawing.Size(76, 30)
+    $cancelBtn.Text = 'Cancel'
+    $cancelBtn.Location = New-Object System.Drawing.Point(512, 404)
+    $cancelBtn.Size = New-Object System.Drawing.Size(96, 30)
 
     $dlg.Tag = @{
         item = $Item; row = $Row
+        nameBox = $nameBox
         baseBox = $baseBox; rowsPanel = $rowsPanel
+        addBtn = $addBtn; hintLbl = $hintLbl
         previewLbl = $previewLbl; saveChk = $saveChk
-        openBtn = $openBtn; sendBtn = $sendBtn; cancelBtn = $cancelBtn
+        openBtn = $openBtn; saveBtn = $saveBtn; sendBtn = $sendBtn; cancelBtn = $cancelBtn
     }
+    $dlg.Controls.Add($nameBox)
     $dlg.Controls.Add($baseBox)
     $dlg.Controls.Add($rowsPanel)
     $dlg.Controls.Add($addBtn)
     $dlg.Controls.Add($previewLbl)
     $dlg.Controls.Add($saveChk)
+    $dlg.Controls.Add($hintLbl)
     $dlg.Controls.Add($openBtn)
+    $dlg.Controls.Add($saveBtn)
     $dlg.Controls.Add($sendBtn)
     $dlg.Controls.Add($cancelBtn)
-    $dlg.AcceptButton = $sendBtn
+    # Enter maps to Save (writes config without sending), never to Send; Send requires an explicit click or Ctrl+Enter
+    $dlg.AcceptButton = $saveBtn
     $dlg.CancelButton = $cancelBtn
 
     foreach ($p in @($Item.params)) {
         Add-EditorParamRow -Dlg $dlg -ParamObj $p | Out-Null
     }
 
+    $nameBox.Add_TextChanged($script:editorChanged)
     $baseBox.Add_TextChanged($script:editorChanged)
     $addBtn.Add_Click($script:editorAddRow)
+    $saveBtn.Add_Click($script:editorSaveOnly)
     $sendBtn.Add_Click($script:editorSend)
     $openBtn.Add_Click($script:editorOpenBrowser)
     $dlg.Add_KeyDown({
@@ -2623,7 +2884,7 @@ $btnReload.Add_Click({
     }
 })
 
-# Hide when clicking outside (QQ style); an open context menu does not count as deactivation
+# Hide when clicking outside; an open context menu does not count as deactivation
 $script:menuOpen = $false
 $popup.Add_Deactivate({
     if (-not $script:menuOpen) {
@@ -2822,7 +3083,47 @@ if ($SelfTest) {
         $hit = Get-TabAtX $hitX
         if ($hit -ne $sl.index) { Write-Output ('SLANT : FAILED (hit test ' + $hit + ' != ' + $sl.index + ')'); exit 1 }
     }
-    Write-Output ('SLANT  : ok (' + $slots.Count + ' labels one row, ' + [int]$script:slantAngle + 'deg, stripH=' + $script:tabStripH + 'px)')
+    Write-Output ('SLANT  : ok (' + $slots.Count + ' tabs, mode=' + $script:tabMode + ', ' + [int]$script:slantAngle + 'deg, stripH=' + $script:tabStripH + 'px)')
+    # Adaptive tab mode assertion: tabs that fit on one horizontal row use conventional flat tabs; wider sets switch to slanted tabs
+    $savedPages = $script:pages
+    $savedSel = $script:selIndex
+    try {
+        $script:pages = New-Object System.Collections.ArrayList
+        [void]$script:pages.Add(@{ name = 'api.local'; color = [System.Drawing.Color]::FromArgb(255, 232, 241, 255) })
+        [void]$script:pages.Add(@{ name = 'test.io'; color = [System.Drawing.Color]::FromArgb(255, 234, 247, 238) })
+        Update-TabStripLayout
+        if ($script:tabMode -ne 'flat') { Write-Output 'TABMODE : FAILED (2 short tabs should use conventional horizontal tabs)'; exit 1 }
+        if ($script:tabStripH -ne $script:flatTabH) { Write-Output 'TABMODE : FAILED (flat strip height)'; exit 1 }
+        $fs = @($script:tabSlots)
+        if ($fs.Count -ne 2) { Write-Output 'TABMODE : FAILED (flat slot count)'; exit 1 }
+        for ($ti = 0; $ti -lt $fs.Count; $ti++) {
+            if ($fs[$ti].bboxTop -lt -1 -or $fs[$ti].bboxBottom -gt ($script:tabStripH + 1)) { Write-Output 'TABMODE : FAILED (flat bbox outside strip)'; exit 1 }
+            $hitt = Get-TabAtX ($fs[$ti].slotX + [int]($fs[$ti].slotW / 2))
+            if ($hitt -ne $ti) { Write-Output 'TABMODE : FAILED (flat hit test)'; exit 1 }
+        }
+        # A single long tab still fits horizontally -> stays conventional
+        $script:pages.Clear()
+        [void]$script:pages.Add(@{ name = 'jsonplaceholder.typicode.com'; color = [System.Drawing.Color]::FromArgb(255, 243, 232, 255) })
+        Update-TabStripLayout
+        if ($script:tabMode -ne 'flat') { Write-Output 'TABMODE : FAILED (1 long tab should still be flat)'; exit 1 }
+        # Restore real pages and run Fit to make sure the strip is not pushed off the bottom
+        $script:pages = $savedPages
+        Update-TabStripLayout
+        Fit-PopupToTab
+        if ($script:tabStrip.Bottom -gt $popup.ClientSize.Height) { Write-Output 'TABMODE : FAILED (strip below window bottom after restore)'; exit 1 }
+        # Seven long names cannot fit one horizontal row -> must switch to slanted
+        $script:pages = New-Object System.Collections.ArrayList
+        1..7 | ForEach-Object { [void]$script:pages.Add(@{ name = ('very-long-socket-name-example-' + $_ + '.example.com'); color = [System.Drawing.Color]::FromArgb(255, 232, 251, 251) }) }
+        Update-TabStripLayout
+        if ($script:tabMode -ne 'slant') { Write-Output 'TABMODE : FAILED (7 long tabs must switch to slant mode)'; exit 1 }
+    } finally {
+        $script:pages = $savedPages
+        $script:selIndex = $savedSel
+        Update-TabStripLayout
+        Fit-PopupToTab
+        try { $script:tabStrip.Invalidate() } catch { }
+    }
+    Write-Output ('TABMODE : ok (adaptive flat<->slant, current=' + $script:tabMode + ')')
         # Dynamic height smoke test: switching tabs with different content amounts should change the height
     if (@($script:pages).Count -ge 2) {
         Select-Tab 0
@@ -2941,20 +3242,115 @@ if ($SelfTest) {
         if ($nRows -ne @($edRow.Tag.item.params).Count) {
             Write-Output ('EDITOR : FAILED (rows ' + $nRows + ' != params ' + @($edRow.Tag.item.params).Count + ')'); exit 1
         }
-                # Controls must not overlap: [Open in browser][Send][Cancel] button chain + checkbox - guards the geometry regression
-        if ($edlg.Tag.saveChk.Right -gt $edlg.Tag.openBtn.Left) {
-            Write-Output ('EDITOR : FAILED (saveChk x=' + $edlg.Tag.saveChk.Right + ' overlaps openBtn x=' + $edlg.Tag.openBtn.Left + ')'); exit 1
+                # Controls must not overlap: [Open in browser][Save][Send][Cancel] bottom chain + checkbox (next to Add parameter)
+        if ($edlg.Tag.saveChk.Top -lt $edlg.Tag.rowsPanel.Bottom -or $edlg.Tag.saveChk.Right -gt ($edlg.ClientSize.Width - 12)) {
+            Write-Output 'EDITOR : FAILED (saveChk misplaced)'; exit 1
         }
-        if ($edlg.Tag.openBtn.Right -gt $edlg.Tag.sendBtn.Left) {
-            Write-Output 'EDITOR : FAILED (openBtn overlaps sendBtn)'; exit 1
+        if ($edlg.Tag.openBtn.Right -gt $edlg.Tag.saveBtn.Left) {
+            Write-Output 'EDITOR : FAILED (openBtn overlaps saveBtn)'; exit 1
+        }
+        if ($edlg.Tag.saveBtn.Right -gt $edlg.Tag.sendBtn.Left) {
+            Write-Output 'EDITOR : FAILED (saveBtn overlaps sendBtn)'; exit 1
         }
         if ($edlg.Tag.sendBtn.Right -gt $edlg.Tag.cancelBtn.Left) {
             Write-Output 'EDITOR : FAILED (sendBtn overlaps cancelBtn)'; exit 1
         }
-                if ($edlg.Tag.openBtn.Text -notlike '*browser*') {
+        if ($edlg.Tag.openBtn.Text -notlike '*browser*') {
             Write-Output 'EDITOR : FAILED (editor missing browser button label)'; exit 1
         }
+        if ($edlg.Tag.addBtn.Right -gt $edlg.Tag.saveChk.Left) {
+            Write-Output 'EDITOR : FAILED (addBtn overlaps saveChk)'; exit 1
+        }
+        if ($edlg.Tag.hintLbl.Right -gt $edlg.Tag.openBtn.Left -or $edlg.Tag.cancelBtn.Right -gt ($edlg.ClientSize.Width - 12)) {
+            Write-Output 'EDITOR : FAILED (bottom row exceeds dialog width or overlaps hintLbl)'; exit 1
+        }
+        # Single-line fit guard: English button/checkbox labels must never wrap or clip (pad covers button chrome + checkbox glyph)
+        foreach ($fitPair in @(
+            @($edlg.Tag.addBtn, 26), @($edlg.Tag.saveChk, 28), @($edlg.Tag.hintLbl, 8),
+            @($edlg.Tag.openBtn, 26), @($edlg.Tag.saveBtn, 26), @($edlg.Tag.sendBtn, 26), @($edlg.Tag.cancelBtn, 26)
+        )) {
+            $fc = $fitPair[0]; $pad = [int]$fitPair[1]
+            $msz = [System.Windows.Forms.TextRenderer]::MeasureText([string]$fc.Text, $fc.Font)
+            if (($msz.Width + $pad) -gt $fc.Width -or $msz.Height -gt $fc.Height) {
+                Write-Output ('EDITOR : FAILED (label wraps/clips: "' + $fc.Text + '" needs ' + ($msz.Width + $pad) + 'px, has ' + $fc.Width + 'px)'); exit 1
+            }
+        }
+        # Enter must default to Save-only (never Send, so pressing Enter cannot fire a request by accident)
+        if ($edlg.AcceptButton -ne $edlg.Tag.saveBtn -or $edlg.Tag.saveBtn.Text -ne 'Save') {
+            Write-Output 'EDITOR : FAILED (Enter must trigger Save-only, not Send)'; exit 1
+        }
+        # Name box pre-filled with current name; unchanged own name must never be treated as duplicate
+        if ($null -eq $edlg.Tag.nameBox -or $edlg.Tag.nameBox.Text -ne [string]$edRow.Tag.item.name) {
+            Write-Output 'EDITOR : FAILED (nameBox missing or initial name mismatch)'; exit 1
+        }
+        if (-not ($edlg.Tag.nameBox.Bottom -le $edlg.Tag.baseBox.Top)) {
+            Write-Output 'EDITOR : FAILED (nameBox overlaps baseBox)'; exit 1
+        }
+        Update-EditorPreview -Dlg $edlg
+        if (-not $edlg.Tag.sendBtn.Enabled -or -not $edlg.Tag.saveBtn.Enabled) { Write-Output 'EDITOR : FAILED (unchanged own name must not be flagged as duplicate)'; exit 1 }
+        $origName = [string]$edRow.Tag.item.name
+        try {
+            $ownerTab = $null
+            foreach ($tb in @($script:cfg.tabs)) {
+                foreach ($it in @($tb.items)) { if ([object]::ReferenceEquals($it, $edRow.Tag.item)) { $ownerTab = $tb; break } }
+                if ($ownerTab) { break }
+            }
+            $sibName = $null
+            if ($ownerTab) {
+                foreach ($sib in @($ownerTab.items)) {
+                    if (-not [object]::ReferenceEquals($sib, $edRow.Tag.item)) { $sibName = [string]$sib.name; break }
+                }
+            }
+            if ($sibName) {
+                $edlg.Tag.nameBox.Text = ('  ' + $sibName + '  ')   # trimmed sibling name must still be caught as duplicate
+                Update-EditorPreview -Dlg $edlg
+                if ($edlg.Tag.sendBtn.Enabled -or $edlg.Tag.openBtn.Enabled -or $edlg.Tag.saveBtn.Enabled) { Write-Output 'EDITOR : FAILED (duplicate name should disable save/send/open buttons)'; exit 1 }
+                if ($edlg.Tag.previewLbl.ForeColor -ne $script:colors.Red) { Write-Output 'EDITOR : FAILED (duplicate name warning should be red)'; exit 1 }
+                Invoke-EditorSend -Dlg $edlg -ForceSave $false -SaveOnly $true
+                if ([string]$edRow.Tag.item.name -ne $origName) { Write-Output 'EDITOR : FAILED (duplicate rename leaked into item)'; exit 1 }
+                if ($edlg.DialogResult -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 'EDITOR : FAILED (duplicate rename should not close dialog)'; exit 1 }
+            }
+            $edlg.Tag.nameBox.Text = '   '
+            Update-EditorPreview -Dlg $edlg
+            if ($edlg.Tag.saveBtn.Enabled -or $edlg.Tag.sendBtn.Enabled) { Write-Output 'EDITOR : FAILED (blank name must be rejected)'; exit 1 }
+        } finally {
+            $edRow.Tag.item.name = $origName
+            Update-RowParamDisplay -Row $edRow
+        }
         $edlg.Dispose()
+        # Commit tests run on a fresh dialog (Invoke-EditorSend closes the dialog on success)
+        $edlg2 = New-ParamEditorForm -Item $edRow.Tag.item -Row $edRow
+        try {
+            $edlg2.Tag.nameBox.Text = $origName + ' (test rename)'
+            Update-EditorPreview -Dlg $edlg2
+            if (-not $edlg2.Tag.saveBtn.Enabled) { Write-Output 'EDITOR : FAILED (unique new name should enable save)'; exit 1 }
+            $edlg2.Tag.row = $null
+            $edlg2.Tag.saveChk.Checked = $false
+            Invoke-EditorSend -Dlg $edlg2 -ForceSave $false
+            if ([string]$edRow.Tag.item.name -ne ($origName + ' (test rename)')) { Write-Output 'EDITOR : FAILED (valid rename did not commit to item)'; exit 1 }
+            if ($edRow.Tag.nameLbl.Text -ne $origName) { Write-Output 'EDITOR : FAILED (selftest mutated live row label unexpectedly)'; exit 1 }
+        } finally {
+            $edRow.Tag.item.name = $origName
+            $edlg2.Dispose()
+        }
+        # Save-only (Enter / Save button) with a real row: must persist and refresh the row label, and never fire a request (config restored byte-for-byte)
+        $edlg3 = New-ParamEditorForm -Item $edRow.Tag.item -Row $edRow
+        $cfgBackup = [System.IO.File]::ReadAllBytes($ConfigPath)
+        $pendBefore = $script:pending.Count
+        $busyBefore = $script:busyRows.Count
+        $stTextBefore = $statusLabel.Text
+        try {
+            $edlg3.Tag.nameBox.Text = $origName + ' (save-only test)'
+            Invoke-EditorSend -Dlg $edlg3 -ForceSave $false -SaveOnly $true
+            if ($edRow.Tag.nameLbl.Text -ne ($origName + ' (save-only test)')) { Write-Output 'EDITOR : FAILED (SaveOnly did not refresh row name label)'; exit 1 }
+            if ($script:pending.Count -ne $pendBefore -or $script:busyRows.Count -ne $busyBefore) { Write-Output 'EDITOR : FAILED (SaveOnly must never fire a request)'; exit 1 }
+        } finally {
+            [System.IO.File]::WriteAllBytes($ConfigPath, $cfgBackup)
+            $statusLabel.Text = $stTextBefore
+            $edRow.Tag.item.name = $origName
+            Update-RowParamDisplay -Row $edRow
+            $edlg3.Dispose()
+        }
                 # Pencil / Bin / Globe buttons must have borders, never overlap, never cover the status area; labels must not intrude into the button area
         foreach ($rr2 in @($script:rows)) {
             $t = $rr2.Tag

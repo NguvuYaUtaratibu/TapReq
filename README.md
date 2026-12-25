@@ -9,11 +9,12 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 ## Features
 
 - **Tray-resident** — left-click the icon to pop up the panel; clicking anywhere outside dismisses it. You can also use the global hotkey `Ctrl+Alt+G`.
-- **Slanted socket tabs** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, `127.0.0.1:8080`, ...) in a custom-drawn, single-row angled tab strip. The active tab blends into its page background.
+- **Adaptive socket tabs (flat → slanted)** — requests are grouped by socket (`httpbin.org`, `localhost:3000`, ...). As long as the tab labels fit on a single horizontal row, conventional flat tabs are used. Once they would overflow onto a second row, the strip automatically switches to slanted 75° tabs on a single line. In both modes the active tab blends into its page background.
 - **One-click send** — requests run in a background runspace pool, so the UI never blocks. Each row shows a green/red result plus elapsed time.
 - **Abort in-flight requests** — a red `Abort` button appears in the header while requests are pending; clicking it aborts the underlying HTTP connections immediately instead of waiting for the timeout. Clicking a busy row aborts just that request (status shows `Aborted`).
 - **Add URL from the panel** — click `+ Add` (or tray menu → *Add URL...*), paste a URL and it is validated live, written to `config.json` as a `GET` item and selected immediately. Query parameters are split into editable params; the item joins its existing socket tab or creates a new tab (up to 7 sockets). Oversized URLs (over 2048 characters, e.g. base64 payloads) and endpoints already present with only different parameters are rejected with a red hint.
-- **Hot parameter chips** — parameters marked `hot: true` show up as chips on the row. Click a chip for a value picker (with `options` presets or free input), and send from the same dialog. `Shift+click` opens the full parameter editor.
+- **Hot parameter chips** — parameters marked `hot: true` show up as chips on the row. Click a chip for a value picker (with `options` presets or free input), and send from the same dialog. `Shift+click` (or the pencil button) opens the full item editor.
+- **Edit name, URL and parameters safely** — the editor also edits the item's `name`, checked live against other items in the same socket (duplicates, blank names or names over 60 characters show a red hint and block saving). Clicking **Save** (or pressing **Enter**) writes the changes back to `config.json` and updates the row without firing any request; click **Send** (or `Ctrl+Enter`) to commit and fire immediately.
 - **Smart scheme inference** — multi-label domains default to `https`, `localhost`/IP/`host:port` default to `http`, an explicit scheme is respected, and bare paths (`/health`) attach to their socket.
 - **Quick actions** — open any URL in the default browser, copy the URL from the right-click menu, send all requests, or toggle "Start with Windows".
 - **CLI mode** — send a single request by name or index and get a JSON result for scripting.
@@ -46,7 +47,9 @@ Built with **PowerShell 5.1 + WinForms** — no installers, no NuGet packages, n
 | Left-click tray icon / `Ctrl+Alt+G` | Show or hide the panel |
 | Click a row | Send that request (or abort it if that row is currently sending) |
 | Click `Abort` in the header | Abort all in-flight requests immediately |
-| `Shift+click` a row or click the pencil | Open the parameter editor |
+| `Shift+click` a row or click the pencil | Open the item editor (name, base URL, parameters) |
+| Press `Enter` / click `Save` in the editor | Save changes to `config.json` without sending a request |
+| Click `Send` / press `Ctrl+Enter` in the editor | Commit changes and send the request immediately |
 | Click a hot chip | Pick or type a parameter value, then send |
 | Click the globe | Open the resolved URL in the default browser |
 | Click the bin | Delete the item (confirms first) |
@@ -65,6 +68,12 @@ All sample URLs use public demo services — no internal hosts or credentials:
 - `https://jsonplaceholder.typicode.com/posts` — GET with a `userId` hot chip
 - `https://jsonplaceholder.typicode.com/posts/1` — GET a single resource
 - `/health` on the `localhost:3000` socket — relative path demo
+- `https://postman-echo.com/get` — GET with a `foo` hot chip
+- `https://postman-echo.com/post` — POST with a JSON body
+- `https://dummyjson.com/products` — GET with a `limit` hot chip
+- `https://dummyjson.com/products/add` — POST with a JSON body
+- `https://api.github.com/zen` — plain GET, no parameters
+- `https://api.github.com/repos/octocat/Hello-World` — fetch a public repo
 
 ## Configuration
 

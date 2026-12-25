@@ -76,6 +76,76 @@
           ]
         }
       ]
+    },
+    {
+      "name": "postman-echo.com",
+      "color": "#F3E8FF",
+      "items": [
+        {
+          "name": "Echo GET",
+          "method": "GET",
+          "url": "https://postman-echo.com/get",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "foo", "value": "bar", "hot": true, "options": ["bar", "tapreq", "demo"] }
+          ]
+        },
+        {
+          "name": "Echo POST",
+          "method": "POST",
+          "url": "https://postman-echo.com/post",
+          "body": "{\"from\":\"tapreq\"}",
+          "headers": { "Content-Type": "application/json" },
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "dummyjson.com",
+      "color": "#FDE8E8",
+      "items": [
+        {
+          "name": "List products",
+          "method": "GET",
+          "url": "https://dummyjson.com/products",
+          "body": "",
+          "headers": {},
+          "params": [
+            { "key": "limit", "value": "10", "hot": true, "options": ["5", "10", "20"] }
+          ]
+        },
+        {
+          "name": "Create product",
+          "method": "POST",
+          "url": "https://dummyjson.com/products/add",
+          "body": "{\"title\":\"TapReq\"}",
+          "headers": { "Content-Type": "application/json" },
+          "params": []
+        }
+      ]
+    },
+    {
+      "name": "api.github.com",
+      "color": "#E8FBFB",
+      "items": [
+        {
+          "name": "Zen",
+          "method": "GET",
+          "url": "https://api.github.com/zen",
+          "body": "",
+          "headers": {},
+          "params": []
+        },
+        {
+          "name": "Get repo",
+          "method": "GET",
+          "url": "https://api.github.com/repos/octocat/Hello-World",
+          "body": "",
+          "headers": {},
+          "params": []
+        }
+      ]
     }
   ]
 }
